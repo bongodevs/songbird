@@ -228,6 +228,17 @@ impl<'a> InternalTrack {
                         // ISSUE: need to get next_packet to see its `ts`, but inner_pos==0
                         // will trigger next packet to be taken at mix time.
 
+                        if self.callbacks.seek.is_some() {
+                            self.position = Duration::ZERO;
+                            self.callbacks.seeked(self.position);
+                            if !prevent_events {
+                                drop(interconnect.events.send(EventMessage::ChangeState(
+                                    id,
+                                    TrackStateChange::Position(self.position),
+                                )));
+                            }
+                        }
+
                         if !prevent_events {
                             drop(interconnect.events.send(EventMessage::ChangeState(
                                 id,
@@ -342,7 +353,17 @@ impl<'a> InternalTrack {
             )));
         }
 
-        let backseek_needed = time < self.position;
+        const TIME_RECREATE_FORWARD_THRESHOLD: Duration = Duration::from_secs(12);
+        let supports_time_recreate = matches!(
+            &self.input,
+            InputState::Ready(_, Some(rec)) if rec.supports_time_recreate()
+        );
+        let backseek_needed = time < self.position
+            || (supports_time_recreate
+                && time
+                    > self
+                        .position
+                        .saturating_add(TIME_RECREATE_FORWARD_THRESHOLD));
 
         let time = Time::from(time.as_secs_f64());
         let mut ts = SeekTo::Time {

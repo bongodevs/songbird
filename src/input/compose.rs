@@ -30,6 +30,20 @@ pub trait Compose: Send {
     /// [`create`]: Self::create
     fn should_create_async(&self) -> bool;
 
+    /// Returns `true` when recreating the source at a target offset is faster than linearly
+    /// scanning through an unseekable stream.
+    fn supports_time_recreate(&self) -> bool {
+        false
+    }
+
+    /// Create a source asynchronously starting at the requested playback offset.
+    async fn create_at_async(
+        &mut self,
+        _seek_time: std::time::Duration,
+    ) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+        self.create_async().await
+    }
+
     /// Requests auxiliary metadata which can be accessed without parsing the file.
     ///
     /// This method will never be called by songbird but allows, for instance, access to metadata

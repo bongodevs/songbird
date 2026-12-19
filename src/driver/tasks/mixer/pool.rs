@@ -9,7 +9,8 @@ use flume::Sender;
 use rusty_pool::ThreadPool;
 use std::{result::Result as StdResult, sync::Arc, time::Duration};
 use symphonia_core::{
-    formats::{SeekMode, SeekTo},
+    errors::{Error as SymphError, Result as SymphResult},
+    formats::{SeekMode, SeekTo, SeekedTo},
     io::MediaSource,
 };
 use tokio::runtime::Handle;
@@ -43,8 +44,15 @@ impl BlockyTaskPool {
             Input::Lazy(mut lazy) => {
                 let far_pool = self.clone();
                 if lazy.should_create_async() {
+                    let target_time = lazy
+                        .supports_time_recreate()
+                        .then(|| seek_time.as_ref().and_then(seek_to_duration))
+                        .flatten();
                     self.handle.spawn(async move {
-                        let out = lazy.create_async().await;
+                        let out = match target_time {
+                            Some(offset) => lazy.create_at_async(offset).await,
+                            None => lazy.create_async().await,
+                        };
                         far_pool.send_to_parse(out, lazy, callback, seek_time, config);
                     });
                 } else {
@@ -127,9 +135,15 @@ impl BlockyTaskPool {
                 pool_clone.create(callback, Input::Lazy(rec), Some(seek_time), config);
             },
             _ => {
-                let seek_result = input
-                    .format
-                    .seek(SeekMode::Coarse, copy_seek_to(&seek_time));
+                let use_packet_seek = !input.supports_backseek
+                    && rec.as_ref().is_some_and(|r| r.supports_time_recreate());
+                let seek_result = if use_packet_seek {
+                    seek_forward_packets(&mut input, &seek_time)
+                } else {
+                    input
+                        .format
+                        .seek(SeekMode::Coarse, copy_seek_to(&seek_time))
+                };
                 input.decoder.reset();
                 drop(callback.send(MixerInputResultMessage::Seek(
                     input,
@@ -138,5 +152,49 @@ impl BlockyTaskPool {
                 )));
             },
         });
+    }
+}
+
+fn seek_forward_packets(input: &mut Parsed, seek_time: &SeekTo) -> SymphResult<SeekedTo> {
+    let track_id = input.track_id;
+    let time_base = input
+        .decoder
+        .codec_params()
+        .time_base
+        .ok_or(SymphError::SeekError(
+            symphonia_core::errors::SeekErrorKind::Unseekable,
+        ))?;
+    let required_ts = match *seek_time {
+        SeekTo::Time { time, .. } => time_base.calc_timestamp(time),
+        SeekTo::TimeStamp { ts, .. } => ts,
+    };
+    loop {
+        match input.format.next_packet() {
+            Ok(pkt) => {
+                if pkt.track_id() == track_id && pkt.ts() >= required_ts {
+                    return Ok(SeekedTo {
+                        track_id,
+                        required_ts,
+                        actual_ts: pkt.ts(),
+                    });
+                }
+            },
+            Err(SymphError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(SymphError::SeekError(
+                    symphonia_core::errors::SeekErrorKind::OutOfRange,
+                ));
+            },
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn seek_to_duration(seek_time: &SeekTo) -> Option<Duration> {
+    match seek_time {
+        SeekTo::Time { time, .. } if !super::util::seek_to_is_zero(seek_time) => {
+            let secs = time.seconds as f64 + time.frac;
+            (secs > 0.0 && secs.is_finite()).then(|| Duration::from_secs_f64(secs))
+        },
+        _ => None,
     }
 }
