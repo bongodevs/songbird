@@ -1,3 +1,11 @@
+use std::{
+    io::{Error as IoError, ErrorKind as IoErrorKind, Read, Result as IoResult, Seek, SeekFrom},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError,
+    },
+};
+
 use super::{AudioStream, Metadata, MetadataError, Parsed};
 
 use symphonia_core::{
@@ -24,6 +32,121 @@ pub enum LiveInput {
     Parsed(Parsed),
 }
 
+struct SharedProbeInner {
+    inner: Mutex<Box<dyn MediaSource>>,
+    allow_seek: AtomicBool,
+    actual_seekable: bool,
+}
+
+/// Temporarily disables `is_seekable()` during MP4 probing so Symphonia 0.5's
+/// `IsoMp4Reader::try_new` stops at the first `moof`/`mdat` instead of scanning
+/// every fragment to EOF over sequential HTTP Range requests, then re-enables
+/// full seeking for playback. Retries with seeking enabled if `moov` is at EOF.
+struct ProbeSource {
+    shared: Arc<SharedProbeInner>,
+    prefix: [u8; 12],
+    prefix_len: usize,
+    pos: usize,
+    inner_advanced: bool,
+}
+
+impl ProbeSource {
+    fn from_source(mut inner: Box<dyn MediaSource>) -> IoResult<(Self, bool)> {
+        let actual_seekable = inner.is_seekable();
+        let mut prefix = [0u8; 12];
+        let mut prefix_len = 0usize;
+        while prefix_len < prefix.len() {
+            match inner.read(&mut prefix[prefix_len..]) {
+                Ok(0) => break,
+                Ok(n) => prefix_len += n,
+                Err(e) if e.kind() == IoErrorKind::Interrupted => {},
+                Err(e) => return Err(e),
+            }
+        }
+        let is_mp4 = prefix_len >= 8 && &prefix[4..8] == b"ftyp";
+        let shared = Arc::new(SharedProbeInner {
+            inner: Mutex::new(inner),
+            allow_seek: AtomicBool::new(!is_mp4),
+            actual_seekable,
+        });
+        let source = Self {
+            shared,
+            prefix,
+            prefix_len,
+            pos: 0,
+            inner_advanced: false,
+        };
+        Ok((source, is_mp4))
+    }
+}
+
+impl Read for ProbeSource {
+    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+        if !self.inner_advanced && self.pos < self.prefix_len {
+            let avail = &self.prefix[self.pos..self.prefix_len];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.inner_advanced = true;
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .read(buf)
+    }
+}
+
+impl Seek for ProbeSource {
+    fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
+        if !self.inner_advanced {
+            let target = match pos {
+                SeekFrom::Start(n) => Some(n),
+                SeekFrom::Current(d) => Some(
+                    u64::try_from(i128::from(self.pos as u64) + i128::from(d)).map_err(|_| {
+                        IoError::new(IoErrorKind::InvalidInput, "seek before start")
+                    })?,
+                ),
+                SeekFrom::End(_) => None,
+            };
+            if let Some(t) = target {
+                if t <= self.prefix_len as u64 {
+                    self.pos = t as usize;
+                    return Ok(t);
+                }
+                self.inner_advanced = true;
+                return self
+                    .shared
+                    .inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .seek(SeekFrom::Start(t));
+            }
+            self.inner_advanced = true;
+        }
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .seek(pos)
+    }
+}
+
+impl MediaSource for ProbeSource {
+    fn is_seekable(&self) -> bool {
+        self.shared.actual_seekable && self.shared.allow_seek.load(Ordering::Acquire)
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .byte_len()
+    }
+}
+
 impl LiveInput {
     /// Converts this audio source into a [`Parsed`] object using the supplied format and codec
     /// registries.
@@ -42,24 +165,72 @@ impl LiveInput {
     /// [`Seek`]: https://doc.rust-lang.org/std/io/trait.Seek.html
     pub fn promote(self, codecs: &CodecRegistry, probe: &Probe) -> Result<Self, SymphError> {
         let mut out = self;
+        let mut probe_guard: Option<Arc<SharedProbeInner>> = None;
+        let mut fast_mp4_probe = false;
 
         if let LiveInput::Raw(r) = out {
+            let input: Box<dyn MediaSource> = if r.input.is_seekable() {
+                let (source, is_mp4) = ProbeSource::from_source(r.input)?;
+                probe_guard = Some(Arc::clone(&source.shared));
+                fast_mp4_probe = is_mp4;
+                Box::new(source)
+            } else {
+                r.input
+            };
             // TODO: allow passing in of MSS options?
-            let mss = MediaSourceStream::new(r.input, MediaSourceStreamOptions::default());
+            let mss = MediaSourceStream::new(input, MediaSourceStreamOptions::default());
             out = LiveInput::Wrapped(AudioStream { input: mss });
         }
 
         if let LiveInput::Wrapped(w) = out {
             let input = w.input;
-            let supports_backseek = input.is_seekable();
+            let supports_backseek = probe_guard
+                .as_ref()
+                .map_or_else(|| input.is_seekable(), |g| g.actual_seekable);
 
-            let probe_data = probe.format(
+            let probe_res = probe.format(
                 // Hint is ignored
                 &Hint::new(),
                 input,
                 &FormatOptions::default(),
                 &MetadataOptions::default(),
-            )?;
+            );
+            let probe_data = match probe_res {
+                Ok(data) => data,
+                Err(SymphError::Unsupported(_)) if fast_mp4_probe => {
+                    if let Some(ref guard) = probe_guard {
+                        guard.allow_seek.store(true, Ordering::Release);
+                        guard
+                            .inner
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .seek(SeekFrom::Start(0))?;
+                        let fallback = ProbeSource {
+                            shared: Arc::clone(guard),
+                            prefix: [0u8; 12],
+                            prefix_len: 0,
+                            pos: 0,
+                            inner_advanced: true,
+                        };
+                        let mss = MediaSourceStream::new(
+                            Box::new(fallback),
+                            MediaSourceStreamOptions::default(),
+                        );
+                        probe.format(
+                            &Hint::new(),
+                            mss,
+                            &FormatOptions::default(),
+                            &MetadataOptions::default(),
+                        )?
+                    } else {
+                        return Err(SymphError::Unsupported("missing probe state"));
+                    }
+                },
+                Err(err) => return Err(err),
+            };
+            if let Some(guard) = probe_guard {
+                guard.allow_seek.store(true, Ordering::Release);
+            }
             let format = probe_data.format;
             let meta = probe_data.metadata;
 

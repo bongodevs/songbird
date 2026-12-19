@@ -789,8 +789,12 @@ impl Mixer {
         if let Some(conn) = self.conn_active.as_mut() {
             let now = now.unwrap_or_else(Instant::now);
             if now >= self.keepalive_deadline {
-                conn.udp_tx.send(&self.keepalive_packet)?;
-                self.keepalive_deadline += UDP_KEEPALIVE_GAP;
+                self.keepalive_deadline = now + UDP_KEEPALIVE_GAP;
+                conn.udp_tx
+                    .send(&self.keepalive_packet)
+                    .map(|_| ())
+                    .map_err(Error::from)
+                    .or_else(Error::disarm_would_block)?;
             }
         }
 

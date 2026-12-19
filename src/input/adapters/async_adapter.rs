@@ -323,19 +323,33 @@ impl Seek for AsyncAdapterStream {
 
         self.check_dropped()?;
 
-        let resolved_pos = match pos {
+        let target_pos = match pos {
+            SeekFrom::Start(target) => Some(target),
             SeekFrom::Current(delta) => {
                 let target = i128::from(self.consumer_pos) + i128::from(delta);
-                let target = u64::try_from(target).map_err(|_| {
+                Some(u64::try_from(target).map_err(|_| {
                     IoError::new(IoErrorKind::InvalidInput, "seek before start of stream")
-                })?;
-                if target == self.consumer_pos {
-                    return Ok(target);
-                }
-                SeekFrom::Start(target)
+                })?)
             },
-            other => other,
+            SeekFrom::End(_) => None,
         };
+        if let Some(target) = target_pos {
+            if target == self.consumer_pos {
+                return Ok(target);
+            }
+            if target > self.consumer_pos {
+                if let Ok(skip_len) = usize::try_from(target - self.consumer_pos) {
+                    let mut rb = self.bytes_out.lock();
+                    if skip_len <= rb.occupied_len() {
+                        rb.skip(skip_len);
+                        self.consumer_pos = target;
+                        self.notify_tx.notify_one();
+                        return Ok(target);
+                    }
+                }
+            }
+        }
+        let resolved_pos = target_pos.map_or(pos, SeekFrom::Start);
 
         _ = self.req_tx.send(AdapterRequest::Seek(resolved_pos));
 
