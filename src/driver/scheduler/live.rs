@@ -14,6 +14,20 @@ use crate::driver::test_config::TickStyle;
 
 use super::*;
 
+#[inline]
+fn advance_deadline(deadline: &mut Instant) {
+    let now = Instant::now();
+    if let Some(wait) = deadline.checked_duration_since(now) {
+        std::thread::sleep(wait);
+        *deadline += TIMESTEP_LENGTH;
+    } else if now.saturating_duration_since(*deadline) > TIMESTEP_LENGTH * 2 {
+        // Avoid catch-up RTP bursts after an upstream stall.
+        *deadline = now + TIMESTEP_LENGTH;
+    } else {
+        *deadline += TIMESTEP_LENGTH;
+    }
+}
+
 /// The send-half of a worker thread, with bookkeeping mechanisms to help
 /// the idle task schedule incoming tasks.
 pub struct Worker {
@@ -289,10 +303,7 @@ impl Live {
         });
 
         match mixer {
-            None | Some((_, TickStyle::Timed)) => {
-                std::thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
-                self.deadline += TIMESTEP_LENGTH;
-            },
+            None | Some((_, TickStyle::Timed)) => advance_deadline(&mut self.deadline),
             Some((m, TickStyle::UntimedWithExecLimit(rx))) => {
                 if m.remaining_loops.is_none() {
                     if let Ok(new_val) = rx.recv() {
@@ -315,8 +326,7 @@ impl Live {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn _march_deadline(&mut self) {
-        std::thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
-        self.deadline += TIMESTEP_LENGTH;
+        advance_deadline(&mut self.deadline);
     }
 
     #[inline]
