@@ -1,3 +1,4 @@
+use super::frame_stream::FrameStream;
 use crate::{
     constants::OPUS_PASSTHROUGH_STRIKE_LIMIT,
     driver::tasks::message::*,
@@ -7,17 +8,32 @@ use crate::{
 use flume::Receiver;
 use rubato::FftFixedOut;
 use std::time::Instant;
+use symphonia_core::units::TimeBase;
+
+pub enum ReadyInput {
+    Sync(Box<Parsed>),
+    Async(Box<FrameStream>),
+}
+
+impl ReadyInput {
+    pub(crate) fn time_base(&self) -> Option<TimeBase> {
+        match self {
+            Self::Sync(p) => p.decoder.codec_params().time_base,
+            Self::Async(s) => s.time_base,
+        }
+    }
+}
 
 pub enum InputState {
     NotReady(Input),
     Preparing(PreparingInfo),
-    Ready(Parsed, Option<Box<dyn Compose>>),
+    Ready(ReadyInput, Option<Box<dyn Compose>>),
 }
 
 impl InputState {
     pub fn metadata(&mut self) -> Option<Metadata<'_>> {
-        if let Self::Ready(parsed, _) = self {
-            Some(parsed.into())
+        if let Self::Ready(ReadyInput::Sync(parsed), _) = self {
+            Some((&mut **parsed).into())
         } else {
             None
         }
@@ -38,7 +54,7 @@ impl From<Input> for InputState {
         match val {
             a @ Input::Lazy(_) => Self::NotReady(a),
             Input::Live(live, rec) => match live {
-                LiveInput::Parsed(p) => Self::Ready(p, rec),
+                LiveInput::Parsed(p) => Self::Ready(ReadyInput::Sync(Box::new(p)), rec),
                 other => Self::NotReady(Input::Live(other, rec)),
             },
         }

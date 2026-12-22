@@ -1,3 +1,4 @@
+mod frame_stream;
 pub mod mix_logic;
 mod pool;
 mod result;
@@ -53,6 +54,8 @@ struct ActiveCrossfade {
     duration: Duration,
     curve: FadeCurve,
     master_volume: f32,
+    active_this_tick: bool,
+    not_ready_this_tick: bool,
 }
 use symphonia_core::{
     audio::{AudioBuffer, AudioBufferRef, Layout, SampleBuffer, Signal, SignalSpec},
@@ -283,6 +286,8 @@ impl Mixer {
                     duration: spec.duration,
                     curve: spec.curve,
                     master_volume: spec.master_volume,
+                    active_this_tick: false,
+                    not_ready_this_tick: false,
                 });
                 self.add_track(*in_ctx)
             },
@@ -302,9 +307,13 @@ impl Mixer {
             MixerMessage::SetFilters(filters) => {
                 self.filters = filters;
                 self.filter_ring.clear();
+                let filters_active = self.has_active_filters();
                 for track in &mut self.tracks {
                     if track.mix_state.passthrough == Passthrough::Active {
                         track.mix_state.passthrough = Passthrough::Inactive;
+                    }
+                    if filters_active {
+                        track.prepare_opus_fallback(&self.thread_pool);
                     }
                 }
                 Ok(())
@@ -478,12 +487,26 @@ impl Mixer {
     #[inline]
     pub(crate) fn audio_commands_events(&mut self) -> Result<()> {
         // Apply user commands.
+        let mixer_has_filters = self.has_active_filters();
+        let has_crossfade = self.crossfade.is_some();
+        let mut actions = Vec::with_capacity(self.tracks.len());
         for (i, track) in self.tracks.iter_mut().enumerate() {
-            // This causes fallible event system changes,
-            // but if the event thread has died then we'll certainly
-            // detect that on the tick later.
-            // Changes to play state etc. MUST all be handled.
-            let action = track.process_commands(i, &self.interconnect);
+            actions.push(track.process_commands(i, &self.interconnect));
+        }
+        let playing_ct = self
+            .tracks
+            .iter()
+            .filter(|t| t.playing.is_playing())
+            .count();
+        for (i, (track, action)) in self.tracks.iter_mut().zip(actions).enumerate() {
+            let initial_passthrough = !mixer_has_filters
+                && !has_crossfade
+                && playing_ct <= 1
+                && (track.volume - 1.0).abs() < f32::EPSILON;
+
+            if !initial_passthrough && track.playing.is_playing() {
+                track.prepare_opus_fallback(&self.thread_pool);
+            }
 
             if let Some(req) = action.seek_point {
                 track.seek(
@@ -492,7 +515,7 @@ impl Mixer {
                     &self.interconnect,
                     &self.thread_pool,
                     &self.config,
-                    self.prevent_events,
+                    (self.prevent_events, initial_passthrough),
                 );
             }
 
@@ -503,6 +526,7 @@ impl Mixer {
                     &self.thread_pool,
                     &self.config,
                     self.prevent_events,
+                    initial_passthrough,
                 ) {
                     track.callbacks.make_playable = Some(callback);
                     if let Some(fail) = e.as_user() {
@@ -515,7 +539,7 @@ impl Mixer {
                             &self.interconnect,
                             &self.thread_pool,
                             &self.config,
-                            self.prevent_events,
+                            (self.prevent_events, initial_passthrough),
                         );
                     }
                 } else {
@@ -579,7 +603,14 @@ impl Mixer {
 
     #[inline]
     pub fn mix_and_build_packet(&mut self, packet: &mut [u8]) -> Result<usize> {
-        self.step_crossfade();
+        if let Some(cf) = &mut self.crossfade {
+            cf.active_this_tick = false;
+            cf.not_ready_this_tick = false;
+        }
+        self.apply_crossfade_volumes();
+        if !self.config.async_frame_buffering {
+            self.advance_crossfade_clock();
+        }
 
         // Walk over all the audio files, combining into one audio frame according
         // to volume, play state, etc.
@@ -593,6 +624,9 @@ impl Mixer {
             self.sample_buffer.copy_interleaved_typed(&self.symph_mix);
             out
         };
+        if self.config.async_frame_buffering {
+            self.advance_crossfade_clock();
+        }
 
         if self.muted {
             mix_len = MixType::MixedPcm(0);
@@ -821,7 +855,7 @@ impl Mixer {
         }
     }
 
-    fn step_crossfade(&mut self) {
+    fn apply_crossfade_volumes(&mut self) {
         let Some(mut cf) = self.crossfade.take() else {
             return;
         };
@@ -859,15 +893,41 @@ impl Mixer {
         if !self.tracks[oi].playing.is_playing()
             || !self.tracks[ii].playing.is_playing()
             || self.tracks[ii].input.ready_state() != ReadyState::Playable
+            || self.tracks[oi].is_opus_fallback_staging(&self.thread_pool)
         {
             self.crossfade = Some(cf);
             return;
         }
 
-        cf.elapsed = cf.elapsed.saturating_add(TIMESTEP_LENGTH);
-        let progress = (cf.elapsed.as_secs_f64() / cf.duration.as_secs_f64()).min(1.0);
+        let next_elapsed = cf.elapsed.saturating_add(TIMESTEP_LENGTH);
+        let progress = (next_elapsed.as_secs_f64() / cf.duration.as_secs_f64()).min(1.0);
         self.tracks[oi].volume = cf.master_volume * cf.curve.ease_out(progress) as f32;
         self.tracks[ii].volume = cf.master_volume * cf.curve.ease(progress) as f32;
+        cf.active_this_tick = true;
+        self.crossfade = Some(cf);
+    }
+
+    fn advance_crossfade_clock(&mut self) {
+        let Some(mut cf) = self.crossfade.take() else {
+            return;
+        };
+        if !cf.active_this_tick || cf.not_ready_this_tick {
+            self.crossfade = Some(cf);
+            return;
+        }
+        let out_idx = self
+            .track_handles
+            .iter()
+            .position(|h| h.uuid() == cf.out_uuid);
+        let in_idx = self
+            .track_handles
+            .iter()
+            .position(|h| h.uuid() == cf.in_uuid);
+        let (Some(oi), Some(ii)) = (out_idx, in_idx) else {
+            return;
+        };
+
+        cf.elapsed = cf.elapsed.saturating_add(TIMESTEP_LENGTH);
         if cf.elapsed >= cf.duration {
             self.tracks[ii].volume = cf.master_volume;
             self.tracks[oi].playing = PlayMode::Stop;
@@ -921,12 +981,14 @@ impl Mixer {
 
             let should_play = track.playing.is_playing();
 
+            let initial_passthrough = do_passthrough;
             let input = track.get_or_ready_input(
                 i,
                 &self.interconnect,
                 &self.thread_pool,
                 &self.config,
                 self.prevent_events,
+                initial_passthrough,
             );
 
             let (input, mix_state) = match input {
@@ -939,7 +1001,7 @@ impl Mixer {
                         &self.interconnect,
                         &self.thread_pool,
                         &self.config,
-                        self.prevent_events,
+                        (self.prevent_events, initial_passthrough),
                     );
                     continue;
                 },
@@ -958,21 +1020,32 @@ impl Mixer {
                 continue;
             }
 
-            let (mix_type, status) = mix_logic::mix_symph_indiv(
-                &mut self.symph_mix,
-                &mut self.resample_scratch,
-                input,
-                mix_state,
-                vol,
-                do_passthrough.then_some(&mut *opus_frame),
-            );
+            let (mix_type, status) = match input {
+                ReadyInput::Sync(parsed) => mix_logic::mix_symph_indiv(
+                    &mut self.symph_mix,
+                    &mut self.resample_scratch,
+                    parsed,
+                    mix_state,
+                    vol,
+                    do_passthrough.then_some(&mut *opus_frame),
+                ),
+                ReadyInput::Async(stream) => stream.try_pull(
+                    &self.thread_pool,
+                    do_passthrough,
+                    &mut self.symph_mix,
+                    vol,
+                    do_passthrough.then_some(&mut *opus_frame),
+                ),
+            };
 
             let return_here = if let MixType::MixedPcm(pcm_len) = mix_type {
                 len = len.max(pcm_len);
                 false
             } else {
                 if mix_state.passthrough == Passthrough::Inactive {
-                    input.decoder.reset();
+                    if let ReadyInput::Sync(parsed) = input {
+                        parsed.decoder.reset();
+                    }
                 }
                 mix_state.passthrough = Passthrough::Active;
                 true
@@ -983,8 +1056,16 @@ impl Mixer {
             // to recreate? Probably not doable in the general case.
             match status {
                 MixStatus::Live => track.step_frame(),
+                MixStatus::NotReady => {
+                    if let Some(cf) = &mut self.crossfade {
+                        let uuid = self.track_handles[i].uuid();
+                        if uuid == cf.out_uuid || uuid == cf.in_uuid {
+                            cf.not_ready_this_tick = true;
+                        }
+                    }
+                },
                 MixStatus::Errored(e) => {
-                    track.playing = PlayMode::Errored(PlayError::Decode(e.into()))
+                    track.playing = PlayMode::Errored(PlayError::Decode(e.into()));
                 },
                 MixStatus::Ended if track.do_loop() => {
                     drop(self.track_handles[i].seek(Duration::default()));
@@ -1319,5 +1400,227 @@ mod filter_tests {
             let _ = t_handle.recv_async().await;
         });
         assert_eq!(info.unwrap().volume, 1.0);
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn crossfade_freezes_clock_during_not_ready_and_resumes() {
+        let (mut mixer, _listeners) = Mixer::mock(Handle::current(), false);
+        Arc::make_mut(&mut mixer.config).async_frame_buffering = true;
+        let pool = mixer.thread_pool.clone();
+
+        // Outgoing ready PCM FrameStream with plenty of buffered frames.
+        let mut out_raw = Vec::with_capacity(40 * STEREO_FRAME_SIZE);
+        for f in 0..40 {
+            out_raw.extend_from_slice(&[0.25f32; STEREO_FRAME_SIZE]);
+            let _ = f;
+        }
+        let out_bytes: Vec<u8> = out_raw.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let out_stream = super::frame_stream::FrameStream::preload_from_parsed(
+            &pool,
+            match crate::input::LiveInput::Raw(crate::input::AudioStream {
+                input: Box::new(crate::input::RawAdapter::new(
+                    std::io::Cursor::new(out_bytes),
+                    SAMPLE_RATE_RAW as u32,
+                    2,
+                )),
+            })
+            .promote(
+                crate::input::codecs::get_codec_registry(),
+                crate::input::codecs::get_probe(),
+            )
+            .unwrap()
+            {
+                crate::input::LiveInput::Parsed(p) => p,
+                _ => unreachable!(),
+            },
+            DecodeState::default(),
+            Duration::from_secs(2),
+            2,
+            false,
+            || false,
+        )
+        .unwrap();
+
+        let in_stream = super::frame_stream::FrameStream::test_empty_async(2);
+        let in_queue = in_stream.test_shared_queue();
+
+        let out_track = crate::tracks::Track::from(crate::input::Input::from(Vec::<u8>::new()));
+        let (out_handle, mut out_ctx) = out_track.into_context();
+        let _ = out_handle;
+
+        let in_track = crate::tracks::Track::from(crate::input::Input::from(Vec::<u8>::new()));
+        let (in_handle, mut in_ctx) = in_track.into_context();
+
+        out_ctx.track.playing.change_to(PlayMode::Play);
+        in_ctx.track.playing.change_to(PlayMode::Play);
+        mixer.add_track(out_ctx).unwrap();
+        mixer.add_track(in_ctx).unwrap();
+        mixer.tracks[0].input = InputState::Ready(ReadyInput::Async(Box::new(out_stream)), None);
+        mixer.tracks[1].input = InputState::Ready(ReadyInput::Async(Box::new(in_stream)), None);
+        mixer.crossfade = Some(ActiveCrossfade {
+            out_uuid: mixer.track_handles[0].uuid(),
+            in_uuid: mixer.track_handles[1].uuid(),
+            duration: Duration::from_millis(60),
+            elapsed: Duration::ZERO,
+            curve: FadeCurve::Linear,
+            master_volume: 1.0,
+            active_this_tick: false,
+            not_ready_this_tick: false,
+        });
+
+        let mut pkt = [0u8; VOICE_PACKET_MAX];
+        // While incoming yields NotReady for 4 ticks, crossfade elapsed MUST stay frozen at ZERO.
+        for _ in 0..4 {
+            let _ = mixer.mix_and_build_packet(&mut pkt).unwrap();
+            assert_eq!(mixer.crossfade.as_ref().unwrap().elapsed, Duration::ZERO);
+            assert!(mixer.tracks[0].playing.is_playing());
+        }
+
+        // Push 3 Live frames into incoming -> elapsed advances (20ms, 40ms, 60ms) and finishes!
+        in_queue.push_pcm_frames(3, 0.5);
+        for step in 1..=3 {
+            let _ = mixer.mix_and_build_packet(&mut pkt).unwrap();
+            if step < 3 {
+                assert_eq!(
+                    mixer.crossfade.as_ref().unwrap().elapsed,
+                    Duration::from_millis(step * 20)
+                );
+            }
+        }
+        assert!(mixer.crossfade.is_none());
+        assert!(!mixer.tracks[0].playing.is_playing());
+        assert_eq!(mixer.tracks[1].volume, 1.0);
+        drop(in_handle);
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn async_preserves_native_opus_passthrough_and_toggles_cleanly() {
+        let (t_handle, base_cfg) = Config::test_cfg(true);
+        let config = base_cfg.async_frame_buffering(true);
+        let mut driver = Driver::new(config);
+
+        let track =
+            driver.play_input(File::new(crate::constants::test_data::FILE_WEBM_TARGET).into());
+        t_handle.ready_track(&track, None).await;
+
+        // From tick 1 onward, normal Opus track MUST stay in native passthrough (zero re-encode).
+        for _ in 0..10 {
+            t_handle.tick(1);
+            let pkt = t_handle.recv_async().await;
+            assert!(
+                pkt.raw().unwrap().is_passthrough(),
+                "async_frame_buffering must preserve native Opus passthrough from frame 0"
+            );
+        }
+
+        // Toggle volume != 1.0 -> advance tick to deliver command & trigger async fallback warmup,
+        // wait briefly for BlockyTaskPool warmup off the Live thread, then verify Mixed PCM & back!
+        track.set_volume(0.5).unwrap();
+        t_handle.tick(1);
+        let _ = t_handle.recv_async().await;
+        let mut switched_mix = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            t_handle.tick(1);
+            let pkt = t_handle.recv_async().await;
+            match pkt.raw() {
+                Some(raw) if raw.is_mixed_with_nonzero_signal() => {
+                    switched_mix = true;
+                    break;
+                },
+                Some(raw) if raw.is_explicit_silence() => {},
+                None => {},
+                other => panic!("unexpected packet while warming fallback: {other:?}"),
+            }
+        }
+        assert!(
+            switched_mix,
+            "volume != 1.0 must switch cleanly to Mixed PCM"
+        );
+
+        track.set_volume(1.0).unwrap();
+        t_handle.tick(1);
+        let _ = t_handle.recv_async().await;
+        t_handle.tick(1);
+        let pkt_back = t_handle.recv_async().await;
+        assert!(
+            pkt_back.raw().unwrap().is_passthrough(),
+            "restoring volume == 1.0 must resume Opus passthrough"
+        );
+
+        // Toggle active filter during passthrough -> Mixed PCM, then idle filter -> passthrough returns.
+        driver.set_filters(vec![Box::new(GainFilter {
+            gain: 0.25,
+            idle: false,
+        })]);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        t_handle.tick(1);
+        let _ = t_handle.recv_async().await;
+        let mut switched_filt = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            t_handle.tick(1);
+            let pkt = t_handle.recv_async().await;
+            match pkt.raw() {
+                Some(raw) if raw.is_mixed_with_nonzero_signal() => {
+                    switched_filt = true;
+                    break;
+                },
+                Some(raw) if raw.is_explicit_silence() => {},
+                None => {},
+                other => panic!("unexpected packet while warming filter fallback: {other:?}"),
+            }
+        }
+        assert!(
+            switched_filt,
+            "active filter on Opus async stream must switch cleanly to Mixed PCM"
+        );
+
+        driver.set_filters(vec![Box::new(GainFilter {
+            gain: 0.5,
+            idle: true,
+        })]);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        t_handle.tick(1);
+        let _ = t_handle.recv_async().await;
+        t_handle.tick(1);
+        let pkt_idle = t_handle.recv_async().await;
+        assert!(
+            pkt_idle.raw().unwrap().is_passthrough(),
+            "idle filter must restore native Opus passthrough"
+        );
+
+        // Crossfade activation while outgoing WebM Opus track is playing in passthrough.
+        let ended = Arc::new(AtomicUsize::new(0));
+        let _ = track.add_event(
+            Event::Track(TrackEvent::End),
+            CounterHandler(Arc::clone(&ended)),
+        );
+        let in_handle = driver.crossfade(
+            File::new(crate::constants::test_data::FILE_WEBM_TARGET).into(),
+            CrossfadeSpec {
+                out_uuid: track.uuid(),
+                duration: Duration::from_millis(60),
+                curve: FadeCurve::Linear,
+                master_volume: 1.0,
+            },
+        );
+        for _ in 0..40 {
+            t_handle.tick(1);
+            let _ = t_handle.recv_async().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if ended.load(Ordering::Acquire) == 1 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            ended.load(Ordering::Acquire),
+            1,
+            "outgoing track must finish crossfade"
+        );
+        drop(in_handle);
     }
 }

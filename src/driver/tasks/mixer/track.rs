@@ -165,6 +165,20 @@ impl<'a> InternalTrack {
         self.playing.is_playing() || matches!(self.input, InputState::Preparing(_))
     }
 
+    pub(crate) fn prepare_opus_fallback(&mut self, pool: &BlockyTaskPool) {
+        if let InputState::Ready(super::state::ReadyInput::Async(stream), _) = &mut self.input {
+            stream.prepare_fallback(pool);
+        }
+    }
+
+    pub(crate) fn is_opus_fallback_staging(&mut self, pool: &BlockyTaskPool) -> bool {
+        if let InputState::Ready(super::state::ReadyInput::Async(stream), _) = &mut self.input {
+            stream.is_fallback_staging(pool)
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn end(&mut self) -> &mut Self {
         self.playing.change_to(PlayMode::End);
 
@@ -181,7 +195,8 @@ impl<'a> InternalTrack {
         pool: &BlockyTaskPool,
         config: &Arc<Config>,
         prevent_events: bool,
-    ) -> StdResult<(&'a mut Parsed, &'a mut DecodeState), InputReadyingError> {
+        initial_passthrough: bool,
+    ) -> StdResult<(&'a mut ReadyInput, &'a mut DecodeState), InputReadyingError> {
         let input = &mut self.input;
         let mix_state = &mut self.mix_state;
 
@@ -199,10 +214,10 @@ impl<'a> InternalTrack {
 
                 match state {
                     InputState::NotReady(a @ Input::Lazy(_)) => {
-                        pool.create(tx, a, None, config.clone());
+                        pool.create(tx, a, None, config.clone(), initial_passthrough);
                     },
                     InputState::NotReady(Input::Live(audio, rec)) => {
-                        pool.parse(config.clone(), tx, audio, rec, None);
+                        pool.parse(config.clone(), tx, audio, rec, None, initial_passthrough);
                     },
                     _ => unreachable!(),
                 }
@@ -216,17 +231,33 @@ impl<'a> InternalTrack {
 
                 (Err(InputReadyingError::Waiting), None)
             },
+            InputState::Ready(ReadyInput::Sync(_), _) if config.async_frame_buffering => {
+                let (tx, rx) = flume::bounded(1);
+                let mut state = InputState::Preparing(PreparingInfo {
+                    time: Instant::now(),
+                    queued_seek: None,
+                    callback: rx,
+                });
+                std::mem::swap(&mut state, input);
+                let InputState::Ready(ReadyInput::Sync(parsed), rec) = state else {
+                    unreachable!()
+                };
+                pool.preload_parsed(config.clone(), tx, *parsed, rec, initial_passthrough);
+                if !prevent_events {
+                    drop(interconnect.events.send(EventMessage::ChangeState(
+                        id,
+                        TrackStateChange::Ready(ReadyState::Preparing),
+                    )));
+                }
+                (Err(InputReadyingError::Waiting), None)
+            },
             InputState::Preparing(info) => {
                 let queued_seek = info.queued_seek.take();
 
                 let orig_out = match info.callback.try_recv() {
-                    Ok(MixerInputResultMessage::Built(parsed, rec)) => {
-                        *input = InputState::Ready(parsed, rec);
+                    Ok(MixerInputResultMessage::Built(ready, rec)) => {
+                        *input = InputState::Ready(ready, rec);
                         mix_state.reset();
-
-                        // possible TODO: set position to the true track position here?
-                        // ISSUE: need to get next_packet to see its `ts`, but inner_pos==0
-                        // will trigger next packet to be taken at mix time.
 
                         if self.callbacks.seek.is_some() {
                             self.position = Duration::ZERO;
@@ -248,16 +279,16 @@ impl<'a> InternalTrack {
 
                         self.callbacks.playable();
 
-                        if let InputState::Ready(ref mut parsed, _) = input {
-                            Ok(parsed)
+                        if let InputState::Ready(ref mut ready, _) = input {
+                            Ok(ready)
                         } else {
                             unreachable!()
                         }
                     },
-                    Ok(MixerInputResultMessage::Seek(parsed, rec, seek_res)) => {
+                    Ok(MixerInputResultMessage::Seek(ready, rec, seek_res)) => {
                         match seek_res {
                             Ok(pos) => {
-                                if let Some(time_base) = parsed.decoder.codec_params().time_base {
+                                if let Some(time_base) = ready.time_base() {
                                     // Update track's position to match the actual timestamp the
                                     // seek landed at.
                                     let new_time = time_base.calc_time(pos.actual_ts);
@@ -284,10 +315,10 @@ impl<'a> InternalTrack {
                                     // (Symphonia decoder state reset in the thread pool during
                                     // the operation.)
                                     mix_state.reset();
-                                    *input = InputState::Ready(parsed, rec);
+                                    *input = InputState::Ready(ready, rec);
 
-                                    if let InputState::Ready(ref mut parsed, _) = input {
-                                        Ok(parsed)
+                                    if let InputState::Ready(ref mut ready, _) = input {
+                                        Ok(ready)
                                     } else {
                                         unreachable!()
                                     }
@@ -319,7 +350,7 @@ impl<'a> InternalTrack {
 
                 (orig_out, queued_seek)
             },
-            InputState::Ready(ref mut parsed, _) => (Ok((parsed, mix_state)), None),
+            InputState::Ready(ref mut ready, _) => (Ok((ready, mix_state)), None),
         };
 
         match (out, queued_seek) {
@@ -335,8 +366,9 @@ impl<'a> InternalTrack {
         interconnect: &Interconnect,
         pool: &BlockyTaskPool,
         config: &Arc<Config>,
-        prevent_events: bool,
+        (prevent_events, initial_passthrough): (bool, bool),
     ) {
+        const TIME_RECREATE_FORWARD_THRESHOLD: Duration = Duration::from_secs(12);
         if let InputState::Preparing(p) = &mut self.input {
             p.queued_seek = Some(request);
             return;
@@ -346,14 +378,7 @@ impl<'a> InternalTrack {
         let SeekRequest { time, callback } = request;
 
         self.callbacks.seek = Some(callback);
-        if !prevent_events {
-            drop(interconnect.events.send(EventMessage::ChangeState(
-                id,
-                TrackStateChange::Ready(ReadyState::Preparing),
-            )));
-        }
 
-        const TIME_RECREATE_FORWARD_THRESHOLD: Duration = Duration::from_secs(12);
         let supports_time_recreate = matches!(
             &self.input,
             InputState::Ready(_, Some(rec)) if rec.supports_time_recreate()
@@ -381,16 +406,79 @@ impl<'a> InternalTrack {
             }),
         );
 
+        let mut entered_preparing = true;
         match state {
-            InputState::Ready(p, r) => {
+            InputState::Ready(ReadyInput::Sync(p), r) => {
                 if let SeekTo::Time { time: _, track_id } = &mut ts {
                     *track_id = Some(p.track_id);
                 }
 
-                pool.seek(tx, p, r, ts, backseek_needed, config.clone());
+                pool.seek(
+                    tx,
+                    *p,
+                    r,
+                    super::pool::SeekParams {
+                        seek_time: ts,
+                        backseek_needed,
+                        initial_passthrough,
+                    },
+                    config.clone(),
+                );
             },
-            InputState::NotReady(lazy) => pool.create(tx, lazy, Some(ts), config.clone()),
+            InputState::Ready(ReadyInput::Async(mut stream), r) => {
+                match stream.begin_seek(r.is_some()) {
+                    super::frame_stream::SeekPrep::IdleWorker(parsed) => {
+                        if let SeekTo::Time { time: _, track_id } = &mut ts {
+                            *track_id = Some(parsed.track_id);
+                        }
+                        pool.seek(
+                            tx,
+                            *parsed,
+                            r,
+                            super::pool::SeekParams {
+                                seek_time: ts,
+                                backseek_needed,
+                                initial_passthrough,
+                            },
+                            config.clone(),
+                        );
+                    },
+                    super::frame_stream::SeekPrep::Recreate => {
+                        let Some(rec) = r else {
+                            unreachable!("Recreate requires Compose")
+                        };
+                        drop(stream);
+                        pool.create(
+                            tx,
+                            Input::Lazy(rec),
+                            Some(ts),
+                            config.clone(),
+                            initial_passthrough,
+                        );
+                    },
+                    super::frame_stream::SeekPrep::UnseekableBusy => {
+                        entered_preparing = false;
+                        self.input = InputState::Ready(ReadyInput::Async(stream), None);
+                        self.callbacks.readying_error(PlayError::Seek(
+                            SymphError::SeekError(
+                                symphonia_core::errors::SeekErrorKind::Unseekable,
+                            )
+                            .into(),
+                        ));
+                    },
+                }
+            },
+            InputState::NotReady(lazy) => {
+                pool.create(tx, lazy, Some(ts), config.clone(), initial_passthrough);
+            },
             InputState::Preparing(_) => unreachable!(), // Covered above.
+        }
+
+        if entered_preparing && !prevent_events {
+            drop(interconnect.events.send(EventMessage::ChangeState(
+                id,
+                TrackStateChange::Ready(ReadyState::Preparing),
+            )));
         }
     }
 }

@@ -147,6 +147,18 @@ pub struct Config {
     pub use_softclip: bool,
 
     #[cfg(feature = "driver")]
+    /// Enables background per-track `FrameStream` decode/packet buffering off the Live scheduler thread.
+    ///
+    /// Disabled by default; preserves native Opus passthrough and 12-packet transition warm-up when enabled.
+    pub async_frame_buffering: bool,
+
+    #[cfg(feature = "driver")]
+    /// Lookahead buffer duration per playing track (ceiling-rounded and clamped in `frame_slots`).
+    ///
+    /// Defaults to 5 seconds; refills start at half capacity (`>= duration / 2` min stall runway).
+    pub frame_buffer_duration: Duration,
+
+    #[cfg(feature = "driver")]
     /// Configures the maximum amount of time to wait for an attempted voice
     /// connection to Discord.
     ///
@@ -221,6 +233,10 @@ impl Default for Config {
             preallocated_tracks: 1,
             #[cfg(feature = "driver")]
             use_softclip: true,
+            #[cfg(feature = "driver")]
+            async_frame_buffering: false,
+            #[cfg(feature = "driver")]
+            frame_buffer_duration: Duration::from_secs(5),
             #[cfg(feature = "driver")]
             driver_retry: Retry::default(),
             #[cfg(feature = "driver")]
@@ -309,6 +325,20 @@ impl Config {
     #[must_use]
     pub fn driver_timeout(mut self, driver_timeout: Option<Duration>) -> Self {
         self.driver_timeout = driver_timeout.map(Into::into);
+        self
+    }
+
+    /// Sets whether async background `FrameStream` buffering is enabled (off by default).
+    #[must_use]
+    pub fn async_frame_buffering(mut self, enabled: bool) -> Self {
+        self.async_frame_buffering = enabled;
+        self
+    }
+
+    /// Sets this `Config`'s per-track lookahead buffer duration (rounded up in `frame_slots`).
+    #[must_use]
+    pub fn frame_buffer_duration(mut self, duration: Duration) -> Self {
+        self.frame_buffer_duration = duration;
         self
     }
 

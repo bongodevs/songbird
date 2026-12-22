@@ -18,6 +18,8 @@ mod decode_mode;
 pub mod filter;
 mod mix_mode;
 pub mod opus;
+#[cfg(test)]
+mod phase_a_baseline;
 pub mod retry;
 mod scheduler;
 pub(crate) mod tasks;

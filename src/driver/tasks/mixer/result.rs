@@ -13,6 +13,7 @@ pub enum MixType {
 
 pub enum MixStatus {
     Live,
+    NotReady,
     Ended,
     Errored(SymphoniaError),
 }

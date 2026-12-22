@@ -1,4 +1,8 @@
-use super::util::copy_seek_to;
+use super::{
+    frame_stream::FrameStream,
+    state::{DecodeState, ReadyInput},
+    util::copy_seek_to,
+};
 
 use crate::{
     driver::tasks::message::MixerInputResultMessage,
@@ -15,6 +19,14 @@ use symphonia_core::{
 };
 use tokio::runtime::Handle;
 
+pub struct SeekParams {
+    pub seek_time: SeekTo,
+    // Not all of symphonia's formats bother to return SeekErrorKind::ForwardOnly.
+    // So, we need *this* flag.
+    pub backseek_needed: bool,
+    pub initial_passthrough: bool,
+}
+
 #[derive(Clone)]
 pub struct BlockyTaskPool {
     pool: ThreadPool,
@@ -29,12 +41,35 @@ impl BlockyTaskPool {
         }
     }
 
+    pub fn execute_job<F: FnOnce() + Send + 'static>(&self, job: F) {
+        self.pool.execute(job);
+    }
+
+    pub fn preload_parsed(
+        &self,
+        config: Arc<Config>,
+        callback: Sender<MixerInputResultMessage>,
+        parsed: Parsed,
+        rec: Option<Box<dyn Compose>>,
+        initial_passthrough: bool,
+    ) {
+        let pool_clone = self.clone();
+        self.pool.execute(move || {
+            if let Some(ready) =
+                into_ready_input(&pool_clone, parsed, &config, initial_passthrough, &callback)
+            {
+                drop(callback.send(MixerInputResultMessage::Built(ready, rec)));
+            }
+        });
+    }
+
     pub fn create(
         &self,
         callback: Sender<MixerInputResultMessage>,
         input: Input,
         seek_time: Option<SeekTo>,
         config: Arc<Config>,
+        initial_passthrough: bool,
     ) {
         // Moves an Input from Lazy -> Live.
         // We either do this on this pool, or move it to the tokio executor as the source requires.
@@ -53,18 +88,37 @@ impl BlockyTaskPool {
                             Some(offset) => lazy.create_at_async(offset).await,
                             None => lazy.create_async().await,
                         };
-                        far_pool.send_to_parse(out, lazy, callback, seek_time, config);
+                        far_pool.send_to_parse(
+                            out,
+                            lazy,
+                            callback,
+                            seek_time,
+                            config,
+                            initial_passthrough,
+                        );
                     });
                 } else {
                     self.pool.execute(move || {
                         let out = lazy.create();
-                        far_pool.send_to_parse(out, lazy, callback, seek_time, config);
+                        far_pool.send_to_parse(
+                            out,
+                            lazy,
+                            callback,
+                            seek_time,
+                            config,
+                            initial_passthrough,
+                        );
                     });
                 }
             },
-            Input::Live(live, maybe_create) => {
-                self.parse(config, callback, live, maybe_create, seek_time)
-            },
+            Input::Live(live, maybe_create) => self.parse(
+                config,
+                callback,
+                live,
+                maybe_create,
+                seek_time,
+                initial_passthrough,
+            ),
         }
     }
 
@@ -75,10 +129,18 @@ impl BlockyTaskPool {
         callback: Sender<MixerInputResultMessage>,
         seek_time: Option<SeekTo>,
         config: Arc<Config>,
+        initial_passthrough: bool,
     ) {
         match create_res {
             Ok(o) => {
-                self.parse(config, callback, LiveInput::Raw(o), Some(rec), seek_time);
+                self.parse(
+                    config,
+                    callback,
+                    LiveInput::Raw(o),
+                    Some(rec),
+                    seek_time,
+                    initial_passthrough,
+                );
             },
             Err(e) => {
                 drop(callback.send(MixerInputResultMessage::CreateErr(e.into())));
@@ -93,6 +155,7 @@ impl BlockyTaskPool {
         input: LiveInput,
         rec: Option<Box<dyn Compose>>,
         seek_time: Option<SeekTo>,
+        initial_passthrough: bool,
     ) {
         let pool_clone = self.clone();
 
@@ -103,10 +166,28 @@ impl BlockyTaskPool {
                     // Some formats (MKV) make SeekTo(0) require a backseek to realign with the
                     // current page.
                     Some(seek_time) if !super::util::seek_to_is_zero(&seek_time) => {
-                        pool_clone.seek(callback, parsed, rec, seek_time, false, config);
+                        pool_clone.seek(
+                            callback,
+                            parsed,
+                            rec,
+                            SeekParams {
+                                seek_time,
+                                backseek_needed: false,
+                                initial_passthrough,
+                            },
+                            config,
+                        );
                     },
                     _ => {
-                        drop(callback.send(MixerInputResultMessage::Built(parsed, rec)));
+                        if let Some(ready) = into_ready_input(
+                            &pool_clone,
+                            parsed,
+                            &config,
+                            initial_passthrough,
+                            &callback,
+                        ) {
+                            drop(callback.send(MixerInputResultMessage::Built(ready, rec)));
+                        }
                     },
                 },
                 Ok(_) => unreachable!(),
@@ -122,17 +203,25 @@ impl BlockyTaskPool {
         callback: Sender<MixerInputResultMessage>,
         mut input: Parsed,
         rec: Option<Box<dyn Compose>>,
-        seek_time: SeekTo,
-        // Not all of symphonia's formats bother to return SeekErrorKind::ForwardOnly.
-        // So, we need *this* flag.
-        backseek_needed: bool,
+        params: SeekParams,
         config: Arc<Config>,
     ) {
+        let SeekParams {
+            seek_time,
+            backseek_needed,
+            initial_passthrough,
+        } = params;
         let pool_clone = self.clone();
 
         self.pool.execute(move || match rec {
             Some(rec) if (!input.supports_backseek) && backseek_needed => {
-                pool_clone.create(callback, Input::Lazy(rec), Some(seek_time), config);
+                pool_clone.create(
+                    callback,
+                    Input::Lazy(rec),
+                    Some(seek_time),
+                    config,
+                    initial_passthrough,
+                );
             },
             _ => {
                 let use_packet_seek = !input.supports_backseek
@@ -145,13 +234,40 @@ impl BlockyTaskPool {
                         .seek(SeekMode::Coarse, copy_seek_to(&seek_time))
                 };
                 input.decoder.reset();
-                drop(callback.send(MixerInputResultMessage::Seek(
-                    input,
-                    rec,
-                    seek_result.map_err(Arc::new),
-                )));
+                if let Some(ready) =
+                    into_ready_input(&pool_clone, input, &config, initial_passthrough, &callback)
+                {
+                    drop(callback.send(MixerInputResultMessage::Seek(
+                        ready,
+                        rec,
+                        seek_result.map_err(Arc::new),
+                    )));
+                }
             },
         });
+    }
+}
+
+fn into_ready_input(
+    pool: &BlockyTaskPool,
+    parsed: Parsed,
+    config: &Config,
+    initial_passthrough: bool,
+    callback: &Sender<MixerInputResultMessage>,
+) -> Option<ReadyInput> {
+    if config.async_frame_buffering {
+        FrameStream::preload_from_parsed(
+            pool,
+            parsed,
+            DecodeState::default(),
+            config.frame_buffer_duration,
+            config.mix_mode.channels(),
+            initial_passthrough,
+            || callback.is_disconnected(),
+        )
+        .map(|s| ReadyInput::Async(Box::new(s)))
+    } else {
+        Some(ReadyInput::Sync(Box::new(parsed)))
     }
 }
 

@@ -5,8 +5,11 @@ use super::UdpRxMessage;
 use super::{Interconnect, TrackContext, WsMessage};
 
 use crate::{
-    driver::{crypto::Cipher, AudioFilter, Bitrate, Config, CrossfadeSpec, CryptoState},
-    input::{AudioStreamError, Compose, Parsed},
+    driver::{
+        crypto::Cipher, tasks::mixer::state::ReadyInput, AudioFilter, Bitrate, Config,
+        CrossfadeSpec, CryptoState,
+    },
+    input::{AudioStreamError, Compose},
 };
 use flume::Sender;
 use std::{
@@ -60,9 +63,9 @@ pub enum MixerInputResultMessage {
     CreateErr(Arc<AudioStreamError>),
     ParseErr(Arc<SymphoniaError>),
     Seek(
-        Parsed,
+        ReadyInput,
         Option<Box<dyn Compose>>,
         Result<SeekedTo, Arc<SymphoniaError>>,
     ),
-    Built(Parsed, Option<Box<dyn Compose>>),
+    Built(ReadyInput, Option<Box<dyn Compose>>),
 }
