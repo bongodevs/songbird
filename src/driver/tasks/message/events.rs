@@ -27,6 +27,10 @@ pub enum TrackStateChange {
     Mode(PlayMode),
     Volume(f32),
     Position(Duration),
+    Clock {
+        position: Duration,
+        play_time: Duration,
+    },
     // Bool indicates user-set.
     Loops(LoopState, bool),
     Total(TrackState),

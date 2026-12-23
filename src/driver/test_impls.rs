@@ -42,6 +42,13 @@ pub type DummyMixer = (Mixer, Listeners);
 impl Mixer {
     #[must_use]
     pub fn mock(handle: Handle, softclip: bool) -> DummyMixer {
+        let (tx, rx) = flume::bounded(1);
+        handle.spawn_blocking(move || tx.send(crate::Config::default().use_softclip(softclip)));
+        Self::mock_with_config(handle, rx.recv().unwrap())
+    }
+
+    #[must_use]
+    pub fn mock_with_config(handle: Handle, config: crate::Config) -> DummyMixer {
         let (mix_tx, mix_rx) = flume::unbounded();
         let (core_tx, core_rx) = flume::unbounded();
         let (event_tx, event_rx) = flume::unbounded();
@@ -54,11 +61,6 @@ impl Mixer {
             events: event_tx,
             mixer: mix_tx,
         };
-
-        // Scheduler must be created from a Tokio context...
-        let (tx, rx) = flume::unbounded();
-        handle.spawn_blocking(move || tx.send(crate::Config::default().use_softclip(softclip)));
-        let config = rx.recv().unwrap();
 
         let mut out = Mixer::new(mix_rx, handle, ic, config);
 

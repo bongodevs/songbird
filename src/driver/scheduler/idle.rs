@@ -13,6 +13,7 @@ const THREAD_CULL_TIMER: Duration = Duration::from_secs(60);
 pub(crate) struct Idle {
     config: Config,
     cull_timer: Duration,
+    available_cores: usize,
     tasks: IntMap<TaskId, ParkedMixer>,
     // track taskids which are live to prevent their realloc? unlikely w u64 but still
     pub(crate) stats: Arc<StatBlock>,
@@ -35,6 +36,8 @@ impl Idle {
         let out = Self {
             config,
             cull_timer: THREAD_CULL_TIMER,
+            available_cores: std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get),
             tasks,
             stats,
             rx,
@@ -193,20 +196,44 @@ impl Idle {
         task: &ParkedMixer,
         avoid: Option<WorkerId>,
     ) -> (&mut Worker, usize) {
-        let idx = self
+        let existing = self
             .workers
             .iter()
-            .position(|w| w.can_schedule(task, avoid))
-            .unwrap_or_else(|| {
-                self.workers.push(Worker::new(
-                    self.next_worker_id.incr(),
-                    self.config.clone(),
-                    self.tx.clone(),
-                    self.stats.clone(),
-                ));
-                self.stats.add_worker();
-                self.workers.len() - 1
+            .position(|worker| worker.can_schedule(task, avoid))
+            .or_else(|| {
+                let previous = avoid?;
+                if !task.mixer.config.async_frame_buffering
+                    || self.workers.len() < self.available_cores
+                {
+                    return None;
+                }
+                // Moving a mixer when all runnable workers are already competing for CPU
+                // creates more contention. Reuse an existing worker with room.
+                let track_limit = self.config.strategy.task_limit()? as u64;
+                self.workers
+                    .iter()
+                    .position(|worker| {
+                        worker.has_id(previous) && worker.stats().live_mixers() < track_limit
+                    })
+                    .or_else(|| {
+                        self.workers
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, worker)| worker.stats().live_mixers() < track_limit)
+                            .min_by_key(|(_, worker)| worker.stats().last_compute_cost_ns())
+                            .map(|(idx, _)| idx)
+                    })
             });
+        let idx = existing.unwrap_or_else(|| {
+            self.workers.push(Worker::new(
+                self.next_worker_id.incr(),
+                self.config.clone(),
+                self.tx.clone(),
+                self.stats.clone(),
+            ));
+            self.stats.add_worker();
+            self.workers.len() - 1
+        });
 
         (&mut self.workers[idx], idx)
     }

@@ -393,7 +393,8 @@ impl Config {
         if self.disposer.is_some() {
             self
         } else {
-            self.disposer(DisposalThread::run())
+            let disposer = self.get_scheduler().disposer();
+            self.disposer(disposer)
         }
     }
 

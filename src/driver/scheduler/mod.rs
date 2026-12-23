@@ -55,6 +55,8 @@ pub struct Scheduler {
 /// drop check on `Scheduler` to clean up resources.
 #[derive(Clone, Debug)]
 struct InnerScheduler {
+    disposer: OnceLock<crate::driver::DisposalThread>,
+    decode_pool: OnceLock<super::tasks::mixer::BlockyTaskPool>,
     tx: Sender<SchedulerMessage>,
     stats: Arc<StatBlock>,
 }
@@ -68,9 +70,32 @@ impl Scheduler {
         let stats = core.stats.clone();
         core.spawn();
 
-        let inner = Arc::new(InnerScheduler { tx, stats });
+        let inner = Arc::new(InnerScheduler {
+            disposer: OnceLock::new(),
+            decode_pool: OnceLock::new(),
+            tx,
+            stats,
+        });
 
         Self { inner }
+    }
+
+    pub(crate) fn disposer(&self) -> crate::driver::DisposalThread {
+        self.inner
+            .disposer
+            .get_or_init(crate::driver::DisposalThread::run)
+            .clone()
+    }
+
+    pub(crate) fn decode_pool(
+        &self,
+        handle: tokio::runtime::Handle,
+    ) -> super::tasks::mixer::BlockyTaskPool {
+        self.inner
+            .decode_pool
+            .get_or_init(|| super::tasks::mixer::BlockyTaskPool::shared(handle.clone()))
+            .clone()
+            .with_handle(handle)
     }
 
     pub(crate) fn new_mixer(
@@ -102,6 +127,11 @@ impl Scheduler {
     #[must_use]
     pub fn worker_threads(&self) -> u64 {
         self.inner.stats.worker_threads()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn migrations(&self) -> u64 {
+        self.inner.stats.migrations()
     }
 
     /// Request a list of handles to statistics for currently live workers.

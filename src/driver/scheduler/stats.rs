@@ -1,20 +1,57 @@
 use std::{
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::{Mode, ParkedMixer, RESCHEDULE_THRESHOLD};
 
 /// Statistics shared by an entire `Scheduler`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StatBlock {
+    epoch: Instant,
     total: AtomicU64,
     live: AtomicU64,
     threads: AtomicU64,
+    #[cfg(test)]
+    migrations: AtomicU64,
+}
+
+impl Default for StatBlock {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            total: AtomicU64::new(0),
+            live: AtomicU64::new(0),
+            threads: AtomicU64::new(0),
+            #[cfg(test)]
+            migrations: AtomicU64::new(0),
+        }
+    }
 }
 
 #[allow(missing_docs)]
 impl StatBlock {
+    pub(crate) fn initial_deadline(&self) -> Instant {
+        let cores =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) as u128;
+        let period = crate::constants::TIMESTEP_LENGTH.as_nanos();
+        let phase = period * (u128::from(self.worker_threads()) % cores) / cores;
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.epoch).as_nanos() % period;
+        let wait = (phase + period - elapsed) % period;
+        now + Duration::from_nanos(wait as u64)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_migration(&self) {
+        self.migrations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn migrations(&self) -> u64 {
+        self.migrations.load(Ordering::Relaxed)
+    }
+
     #[inline]
     pub fn total_mixers(&self) -> u64 {
         self.total.load(Ordering::Relaxed)

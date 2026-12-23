@@ -320,15 +320,15 @@ async fn phase_b_async_8_guilds_jitter_and_not_ready_freeze() {
 
     for idx in 0..8usize {
         let (pkt_tx, pkt_rx) = flume::unbounded::<TickMessage<Vec<u8>>>();
-        let (mut mixer, listeners) = Mixer::mock(Handle::current(), false);
-        listeners_keep.push(listeners);
-        mixer.config = Arc::new(
+        let (mut mixer, listeners) = Mixer::mock_with_config(
+            Handle::current(),
             DriverConfig::default()
                 .use_softclip(false)
                 .async_frame_buffering(true)
                 .frame_buffer_duration(Duration::from_millis(500))
                 .override_connection(Some(OutputMode::Rtp(pkt_tx))),
         );
+        listeners_keep.push(listeners);
 
         let track = if idx < 7 {
             let mut t = Track::from(Input::from(File::new(FILE_WEBM_TARGET)));
@@ -689,4 +689,250 @@ fn phase_a_verify_opus_decoder_state_restoration() {
             m0.max_abs, m0.rms_err, m0.snr_db
         );
     }
+}
+
+// Opt-in release scale benchmark. Run in a dedicated process with PLAYERS and SECONDS_ACTIVE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "load benchmark; run separately in release mode"]
+async fn shared_worker_scale() {
+    use crate::driver::{
+        tasks::message::{Interconnect, MixerConnection, MixerMessage},
+        CryptoMode, Scheduler,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    };
+    use std::{
+        net::UdpSocket,
+        sync::{atomic::AtomicU16, RwLock},
+    };
+    let players = std::env::var("PLAYERS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1000);
+    let seconds = std::env::var("SECONDS_ACTIVE")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(16);
+    let mixers_per_thread = std::env::var("MIXERS_PER_THREAD")
+        .ok()
+        .and_then(|value| value.parse::<NonZeroUsize>().ok())
+        .unwrap_or(NonZeroUsize::new(16).unwrap());
+    let scheduler = Scheduler::new(SchedulerConfig {
+        strategy: SchedulerMode::MaxPerThread(mixers_per_thread),
+        move_expensive_tasks: true,
+    });
+    let measuring = Arc::new(OnceLock::<Instant>::new());
+    let ready = Arc::new(AtomicUsize::new(0));
+    let mut drivers = Vec::with_capacity(players);
+    let mut sinks = Vec::with_capacity(players);
+    let webm_bytes = std::fs::read(FILE_WEBM_TARGET).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect("127.0.0.1:5316").unwrap();
+    for idx in 0..players {
+        let (tx, rx) = flume::bounded(128);
+        let cfg = DriverConfig::default()
+            .scheduler(scheduler.clone())
+            .async_frame_buffering(true)
+            .frame_buffer_duration(Duration::from_secs(5))
+            .use_softclip(false)
+            .override_connection(Some(OutputMode::TimedRtp(tx)));
+        let (mix_tx, mix_rx) = flume::unbounded();
+        let (core_tx, core_rx) = flume::unbounded();
+        let (event_tx, event_rx) = flume::unbounded();
+        let ic = Interconnect {
+            core: core_tx,
+            events: event_tx,
+            mixer: mix_tx.clone(),
+        };
+        scheduler.new_mixer(&cfg, ic, mix_rx);
+        let mode = CryptoMode::Aes256Gcm;
+        #[cfg(feature = "receive")]
+        let (udp_rx, _udp_messages) = flume::unbounded();
+        let connection = MixerConnection {
+            cipher: mode.cipher_from_key(&[0u8; 32]).unwrap(),
+            crypto_state: mode.into(),
+            dave_session: Arc::new(RwLock::new(None)),
+            dave_protocol_version: Arc::new(AtomicU16::new(0)),
+            #[cfg(feature = "receive")]
+            udp_rx,
+            udp_tx: socket.try_clone().unwrap(),
+        };
+        mix_tx
+            .send(MixerMessage::SetConn(connection, idx as u32 + 1))
+            .unwrap();
+        tokio::spawn(async move { while event_rx.recv_async().await.is_ok() {} });
+
+        let mut track = if idx + 1 == players {
+            Track::from(Input::Lazy(Box::new(StallingCompose {
+                data: webm_bytes.clone(),
+                stall_at: 192 * 1024,
+                stall_duration: Duration::from_millis(1400),
+            })))
+        } else {
+            Track::from(Input::from(File::new(FILE_WEBM_TARGET)))
+        };
+        track.loops = crate::tracks::LoopState::Infinite;
+        if idx % 5 == 4 {
+            track.volume = 0.7;
+        }
+        let (handle, ctx) = track.into_context();
+        mix_tx.send(MixerMessage::AddTrack(Box::new(ctx))).unwrap();
+        drivers.push((mix_tx, handle, core_rx));
+        let measuring = Arc::clone(&measuring);
+        let ready = Arc::clone(&ready);
+        sinks.push(tokio::spawn(async move {
+            let mut seen = false;
+            let mut count = 0usize;
+            let mut empty = 0usize;
+            let mut previous = None;
+            let mut previous_recv = None;
+            let mut previous_seq: Option<u16> = None;
+            let mut sequence_breaks = 0usize;
+            let mut gaps = Vec::with_capacity((seconds * 50) as usize);
+            let mut receiver_gaps = Vec::with_capacity((seconds * 50) as usize);
+            while let Ok((sent, sequence)) = rx.recv_async().await {
+                let received = Instant::now();
+                if !seen && sequence.is_some() {
+                    ready.fetch_add(1, Ordering::Release);
+                    seen = true;
+                }
+                let Some(start) = measuring.get() else {
+                    continue;
+                };
+                if sent < *start || sent >= *start + Duration::from_secs(seconds) {
+                    continue;
+                }
+                let Some(seq) = sequence else {
+                    empty += 1;
+                    continue;
+                };
+                if let Some(prev) = previous {
+                    gaps.push(sent.duration_since(prev).as_secs_f64() * 1000.0);
+                }
+                if let Some(prev) = previous_recv {
+                    receiver_gaps.push(received.duration_since(prev).as_secs_f64() * 1000.0);
+                }
+                previous = Some(sent);
+                previous_recv = Some(received);
+                if previous_seq.is_some_and(|p| seq != p.wrapping_add(1)) {
+                    sequence_breaks += 1;
+                }
+                previous_seq = Some(seq);
+                count += 1;
+            }
+            (idx, count, empty, sequence_breaks, gaps, receiver_gaps)
+        }));
+    }
+    let start = Instant::now();
+    while ready.load(Ordering::Acquire) != players && start.elapsed() < Duration::from_secs(60) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ready_count = ready.load(Ordering::Acquire);
+    println!(
+        "startup players={players} ready={ready_count} seconds={:.2}",
+        start.elapsed().as_secs_f64()
+    );
+    assert_eq!(
+        ready_count, players,
+        "every player must produce actual RTP before measurement"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    println!(
+        "begin live={} workers={}",
+        scheduler.live_tasks(),
+        scheduler.worker_threads()
+    );
+    let initial_migrations = scheduler.migrations();
+    let window = Instant::now();
+    measuring.set(window).unwrap();
+    if let Some((_, control, _)) = drivers.first() {
+        let _ = control.set_volume(0.7);
+        let _ = control.seek(Duration::from_millis(500));
+    }
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    println!(
+        "end live={} workers={} active_s={:.3}",
+        scheduler.live_tasks(),
+        scheduler.worker_threads(),
+        window.elapsed().as_secs_f64()
+    );
+    println!("migrations={}", scheduler.migrations() - initial_migrations);
+    for (tx, _, _) in &drivers {
+        let _ = tx.send(MixerMessage::Poison);
+    }
+    drop(drivers);
+    let mut jitter = Vec::new();
+    let mut packets = 0usize;
+    let mut min_frames = usize::MAX;
+    let mut healthy_min = usize::MAX;
+    let mut healthy_empty = 0;
+    let mut receiver_jitter = Vec::new();
+    let mut sequence_breaks = 0usize;
+    let mut freeze = 0f64;
+    let mut lanes = Vec::with_capacity(players);
+    for sink in sinks {
+        let (idx, count, empty, breaks, gaps, receiver_gaps) =
+            tokio::time::timeout(Duration::from_secs(20), sink)
+                .await
+                .unwrap()
+                .unwrap();
+        packets += count;
+        min_frames = min_frames.min(count);
+        sequence_breaks += breaks;
+        if idx == 0 || idx + 1 == players {
+            continue;
+        }
+        healthy_min = healthy_min.min(count);
+        healthy_empty += empty;
+        receiver_jitter.extend(receiver_gaps.into_iter().map(|gap| (gap - 20.0).abs()));
+        let lane_max = gaps
+            .iter()
+            .map(|gap| (gap - 20.0).abs())
+            .fold(0.0, f64::max);
+        lanes.push((idx, count, lane_max));
+        for gap in gaps {
+            if gap >= 40.0 {
+                freeze += gap - 20.0;
+            }
+            jitter.push((gap - 20.0).abs());
+        }
+    }
+    lanes.sort_by(|a, b| b.2.total_cmp(&a.2));
+    println!("worst_lanes={:?}", &lanes[..lanes.len().min(8)]);
+    jitter.sort_by(f64::total_cmp);
+    receiver_jitter.sort_by(f64::total_cmp);
+    let receiver_p99 = receiver_jitter
+        .get(receiver_jitter.len().saturating_sub(1) * 99 / 100)
+        .copied()
+        .unwrap_or_default();
+    let quantile = |p: usize| {
+        jitter
+            .get(jitter.len().saturating_sub(1) * p / 1000)
+            .copied()
+            .unwrap_or_default()
+    };
+    println!("result packets={packets} min_frames={min_frames} seq_breaks={sequence_breaks} healthy_min={healthy_min} healthy_empty={healthy_empty} receiver_p99_ms={receiver_p99:.3} median_ms={:.3} p99_ms={:.3} p999_ms={:.3} max_ms={:.3} freeze_ms={freeze:.3}", quantile(500), quantile(990), quantile(999), quantile(1000));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    println!(
+        "cleanup live={} total={} workers={}",
+        scheduler.live_tasks(),
+        scheduler.total_tasks(),
+        scheduler.worker_threads()
+    );
+    assert_eq!(scheduler.total_tasks(), 0);
+    assert_eq!(sequence_breaks, 0);
+    assert!(
+        healthy_min >= (seconds * 50).saturating_sub(1) as usize,
+        "healthy guild missed RTP ticks"
+    );
+    assert!(
+        quantile(1000) < 5.0,
+        "healthy departure jitter must stay below 5 ms"
+    );
+    assert!(
+        min_frames > 0,
+        "each player must send packets during measurement"
+    );
 }

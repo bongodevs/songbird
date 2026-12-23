@@ -4,11 +4,10 @@ use super::{
     result::{MixStatus, MixType},
     state::{DecodeState, Passthrough},
 };
+#[cfg(test)]
+use crate::constants::STEREO_FRAME_SIZE;
 use crate::{
-    constants::{
-        MONO_FRAME_SIZE, SAMPLE_RATE, SAMPLE_RATE_RAW, STEREO_FRAME_SIZE, TIMESTEP_LENGTH,
-        VOICE_PACKET_MAX,
-    },
+    constants::{MONO_FRAME_SIZE, SAMPLE_RATE, SAMPLE_RATE_RAW, TIMESTEP_LENGTH, VOICE_PACKET_MAX},
     driver::opus::{Channels, Decoder as OpusDecoder},
     input::Parsed,
 };
@@ -20,7 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use symphonia_core::{
     audio::{AudioBuffer, Layout, Signal, SignalSpec},
@@ -47,7 +46,7 @@ pub(crate) fn frame_slots(dur: Duration) -> usize {
 }
 
 pub(crate) enum BufferedFrame {
-    Pcm(Vec<f32>),
+    Pcm(Vec<f32>, usize),
     Opus(Vec<u8>),
     Ended,
     Errored(SymphoniaError),
@@ -63,6 +62,7 @@ struct QueueInner {
     frames: VecDeque<StampedFrame>,
     // An Opus head being mixed may need to be returned while warm-up is pending.
     reserved_opus: bool,
+    filling: bool,
     recycle_pcm: VecDeque<Vec<f32>>,
     recycle_opus: VecDeque<Vec<u8>>,
     generation: u64,
@@ -122,11 +122,9 @@ impl DecodeWorker {
                 }
             }
         }
-        let mut buf = self
-            .opus_hist_pool
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(VOICE_PACKET_MAX));
+        let mut buf = self.opus_hist_pool.pop().unwrap_or_default();
         buf.clear();
+        buf.reserve_exact(pkt.len());
         buf.extend_from_slice(pkt);
         self.raw_opus_history.push_back(buf);
     }
@@ -188,6 +186,7 @@ struct SharedFrameState {
     worker: Mutex<Option<DecodeWorker>>,
     refilling: AtomicBool,
     allow_passthrough: AtomicBool,
+    cancelled: AtomicBool,
     capacity: usize,
     low_water: usize,
     channels: usize,
@@ -214,7 +213,7 @@ impl SharedFrameState {
         }
     }
 
-    fn maybe_spawn_refill(self: &Arc<Self>, pool: &BlockyTaskPool) {
+    fn schedule_refill(self: &Arc<Self>, pool: &BlockyTaskPool) {
         if self
             .refilling
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -222,8 +221,14 @@ impl SharedFrameState {
         {
             return;
         }
+        let deadline = {
+            let mut q = self.queue.lock();
+            q.filling = true;
+            Instant::now() + TIMESTEP_LENGTH * q.frames.len() as u32
+        };
         let shared = Arc::clone(self);
-        pool.execute_job(move || {
+        let refill_pool = pool.clone();
+        pool.execute_source(deadline, move || {
             let batch_gen = shared.queue.lock().generation;
             let mut guard = RefillGuard {
                 shared: Arc::clone(&shared),
@@ -236,97 +241,113 @@ impl SharedFrameState {
                 return;
             };
 
-            loop {
-                let (need_more, mut pcm_buf, mut opus_buf) = {
-                    let mut q = shared.queue.lock();
-                    if q.stopped
-                        || q.generation != batch_gen
-                        || q.frames.len() + usize::from(q.reserved_opus) >= shared.capacity
-                    {
-                        (false, Vec::new(), Vec::new())
-                    } else {
-                        let pcm = q
-                            .recycle_pcm
-                            .pop_front()
-                            .unwrap_or_else(|| Vec::with_capacity(STEREO_FRAME_SIZE));
-                        let opus = q
-                            .recycle_opus
-                            .pop_front()
-                            .unwrap_or_else(|| Vec::with_capacity(VOICE_PACKET_MAX));
-                        (true, pcm, opus)
+            let cancelled = Arc::clone(&shared);
+            crate::input::with_read_cancellation(
+                move || cancelled.cancelled.load(Ordering::Acquire),
+                || {
+                    let started = Instant::now();
+                    loop {
+                        let (need_more, mut pcm_buf, mut opus_buf) = {
+                            let mut q = shared.queue.lock();
+                            if q.stopped
+                                || q.generation != batch_gen
+                                || q.frames.len() + usize::from(q.reserved_opus) >= shared.capacity
+                            {
+                                q.filling = false;
+                                (false, Vec::new(), Vec::new())
+                            } else {
+                                let pcm = q.recycle_pcm.pop_front().unwrap_or_default();
+                                let opus = q.recycle_opus.pop_front().unwrap_or_default();
+                                (true, pcm, opus)
+                            }
+                        };
+                        if !need_more {
+                            break;
+                        }
+
+                        let passthrough = shared.allow_passthrough.load(Ordering::Relaxed);
+                        let (frame, trailing) = decode_one_frame(
+                            &mut worker,
+                            passthrough,
+                            &mut pcm_buf,
+                            &mut opus_buf,
+                            shared.channels,
+                        );
+                        let is_terminal_primary =
+                            matches!(frame, BufferedFrame::Ended | BufferedFrame::Errored(_));
+
+                        let mut retired_pcm = VecDeque::new();
+                        let mut q = shared.queue.lock();
+                        if matches!(&frame, BufferedFrame::Opus(_)) {
+                            // The passthrough path no longer needs decoded-frame allocations.
+                            retired_pcm = std::mem::take(&mut q.recycle_pcm);
+                        } else if pcm_buf.capacity() != 0 {
+                            shared.return_pcm(&mut q, pcm_buf);
+                        }
+                        if opus_buf.capacity() != 0 {
+                            shared.return_opus(&mut q, opus_buf);
+                        }
+
+                        if q.stopped || q.generation != batch_gen {
+                            match frame {
+                                BufferedFrame::Pcm(b, _) => shared.return_pcm(&mut q, b),
+                                BufferedFrame::Opus(b) => shared.return_opus(&mut q, b),
+                                BufferedFrame::Ended | BufferedFrame::Errored(_) => {},
+                            }
+                            break;
+                        }
+
+                        let seq = worker.frame_seq;
+                        worker.frame_seq = worker.frame_seq.wrapping_add(1);
+                        q.frames.push_back(StampedFrame {
+                            generation: batch_gen,
+                            seq,
+                            kind: frame,
+                        });
+
+                        if let Some(term) = trailing {
+                            q.stopped = true;
+                            let kind = match term {
+                                MixStatus::Errored(e) => BufferedFrame::Errored(e),
+                                _ => BufferedFrame::Ended,
+                            };
+                            let term_seq = worker.frame_seq;
+                            worker.frame_seq = worker.frame_seq.wrapping_add(1);
+                            q.frames.push_back(StampedFrame {
+                                generation: batch_gen,
+                                seq: term_seq,
+                                kind,
+                            });
+                            break;
+                        }
+
+                        if is_terminal_primary {
+                            q.stopped = true;
+                            break;
+                        }
+                        drop(q);
+                        drop(retired_pcm);
+                        // Let other streams refill before a single job occupies a worker for a full tick.
+                        if started.elapsed() >= TIMESTEP_LENGTH {
+                            break;
+                        }
                     }
-                };
-                if !need_more {
-                    break;
-                }
-
-                let passthrough = shared.allow_passthrough.load(Ordering::Relaxed);
-                let (frame, trailing) = decode_one_frame(
-                    &mut worker,
-                    passthrough,
-                    &mut pcm_buf,
-                    &mut opus_buf,
-                    shared.channels,
-                );
-                let is_terminal_primary =
-                    matches!(frame, BufferedFrame::Ended | BufferedFrame::Errored(_));
-
+                },
+            );
+            let (keep_worker, refill) = {
                 let mut q = shared.queue.lock();
-                if pcm_buf.capacity() != 0 {
-                    shared.return_pcm(&mut q, pcm_buf);
-                }
-                if opus_buf.capacity() != 0 {
-                    shared.return_opus(&mut q, opus_buf);
-                }
-
-                if q.stopped || q.generation != batch_gen {
-                    match frame {
-                        BufferedFrame::Pcm(b) => shared.return_pcm(&mut q, b),
-                        BufferedFrame::Opus(b) => shared.return_opus(&mut q, b),
-                        BufferedFrame::Ended | BufferedFrame::Errored(_) => {},
-                    }
-                    break;
-                }
-
-                let seq = worker.frame_seq;
-                worker.frame_seq = worker.frame_seq.wrapping_add(1);
-                q.frames.push_back(StampedFrame {
-                    generation: batch_gen,
-                    seq,
-                    kind: frame,
-                });
-
-                if let Some(term) = trailing {
-                    q.stopped = true;
-                    let kind = match term {
-                        MixStatus::Errored(e) => BufferedFrame::Errored(e),
-                        _ => BufferedFrame::Ended,
-                    };
-                    let term_seq = worker.frame_seq;
-                    worker.frame_seq = worker.frame_seq.wrapping_add(1);
-                    q.frames.push_back(StampedFrame {
-                        generation: batch_gen,
-                        seq: term_seq,
-                        kind,
-                    });
-                    break;
-                }
-
-                if is_terminal_primary {
-                    q.stopped = true;
-                    break;
-                }
-            }
-
-            let keep_worker = {
-                let q = shared.queue.lock();
-                !q.stopped && q.generation == batch_gen
+                let keep = !q.stopped && q.generation == batch_gen;
+                q.filling = keep && q.frames.len() + usize::from(q.reserved_opus) < shared.capacity;
+                (keep, q.filling)
             };
             if keep_worker {
                 *shared.worker.lock() = Some(worker);
             }
             shared.refilling.store(false, Ordering::Release);
             guard.completed = true;
+            if refill {
+                shared.schedule_refill(&refill_pool);
+            }
         });
     }
 }
@@ -394,8 +415,8 @@ impl FrameStream {
 
         let mut worker = DecodeWorker::new(parsed, state, channels);
         let mut frames = VecDeque::with_capacity(capacity);
-        let mut pcm_scratch = Vec::with_capacity(STEREO_FRAME_SIZE);
-        let mut opus_scratch = Vec::with_capacity(VOICE_PACKET_MAX);
+        let mut pcm_scratch = Vec::new();
+        let mut opus_scratch = Vec::new();
         let mut stopped = false;
 
         for _ in 0..prebuffer_target {
@@ -446,6 +467,7 @@ impl FrameStream {
             queue: Mutex::new(QueueInner {
                 frames,
                 reserved_opus: false,
+                filling: false,
                 recycle_pcm: VecDeque::with_capacity(capacity + 4),
                 recycle_opus: VecDeque::with_capacity(capacity + OPUS_HISTORY_LEN * 2 + 4),
                 generation: 1,
@@ -454,13 +476,14 @@ impl FrameStream {
             worker: Mutex::new(Some(worker)),
             refilling: AtomicBool::new(false),
             allow_passthrough: AtomicBool::new(initial_allow_passthrough),
+            cancelled: AtomicBool::new(false),
             capacity,
             low_water,
             channels,
         });
 
         if !stopped && prebuffer_target < capacity {
-            shared.maybe_spawn_refill(pool);
+            shared.schedule_refill(pool);
         }
 
         Some(Self {
@@ -546,18 +569,19 @@ impl FrameStream {
                     break;
                 }
                 match front.kind {
-                    BufferedFrame::Pcm(old) => self.shared.return_pcm(&mut q, old),
+                    BufferedFrame::Pcm(old, _) => self.shared.return_pcm(&mut q, old),
                     BufferedFrame::Opus(old) => self.shared.return_opus(&mut q, old),
                     BufferedFrame::Ended | BufferedFrame::Errored(_) => {},
                 }
             }
-            let refill = q.frames.len() + usize::from(q.reserved_opus) <= self.shared.low_water
+            let refill = (q.filling
+                || q.frames.len() + usize::from(q.reserved_opus) <= self.shared.low_water)
                 && !q.stopped;
             (popped_frame, refill)
         };
 
         if should_refill {
-            self.shared.maybe_spawn_refill(pool);
+            self.shared.schedule_refill(pool);
         }
 
         match pulled {
@@ -588,10 +612,10 @@ impl FrameStream {
                     let should_refill = {
                         let mut q = self.shared.queue.lock();
                         q.reserved_opus = false;
-                        q.frames.len() <= self.shared.low_water && !q.stopped
+                        (q.filling || q.frames.len() <= self.shared.low_water) && !q.stopped
                     };
                     if should_refill {
-                        self.shared.maybe_spawn_refill(pool);
+                        self.shared.schedule_refill(pool);
                     }
                     res
                 } else {
@@ -615,12 +639,12 @@ impl FrameStream {
                 }
             },
             Some(StampedFrame {
-                kind: BufferedFrame::Pcm(samples),
+                kind: BufferedFrame::Pcm(samples, channels),
                 ..
             }) => {
                 self.clear_consumer_opus_state();
-                let written = samples.len() / self.channels;
-                mix_interleaved_into_symph(symph_mix, &samples, volume, self.channels);
+                let written = samples.len() / channels;
+                mix_interleaved_into_symph(symph_mix, &samples, volume, channels);
                 self.pending_recycle_pcm = Some(samples);
                 (MixType::MixedPcm(written), MixStatus::Live)
             },
@@ -634,6 +658,11 @@ impl FrameStream {
             }) => (MixType::MixedPcm(0), MixStatus::Errored(e)),
             None => (MixType::MixedPcm(0), MixStatus::NotReady),
         }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.shared.cancelled.store(true, Ordering::Release);
+        self.shared.queue.lock().stopped = true;
     }
 
     pub(crate) fn begin_seek(&mut self, can_recreate: bool) -> SeekPrep {
@@ -661,11 +690,12 @@ impl FrameStream {
         self.local_generation = q.generation;
         q.reserved_opus = false;
         if stop_worker {
+            self.shared.cancelled.store(true, Ordering::Release);
             q.stopped = true;
         }
         while let Some(f) = q.frames.pop_front() {
             match f.kind {
-                BufferedFrame::Pcm(buf) => self.shared.return_pcm(&mut q, buf),
+                BufferedFrame::Pcm(buf, _) => self.shared.return_pcm(&mut q, buf),
                 BufferedFrame::Opus(op) => self.shared.return_opus(&mut q, op),
                 BufferedFrame::Ended | BufferedFrame::Errored(_) => {},
             }
@@ -881,7 +911,7 @@ impl FrameStream {
             rx,
         });
 
-        pool.execute_job(move || {
+        pool.execute_cpu(move || {
             let mut dec = if let Some(mut existing) = warm_dec {
                 if !is_catchup && existing.reset_state().is_err() {
                     return;
@@ -1016,6 +1046,7 @@ impl FrameStream {
             queue: Mutex::new(QueueInner {
                 frames: VecDeque::new(),
                 reserved_opus: false,
+                filling: false,
                 recycle_pcm: VecDeque::new(),
                 recycle_opus: VecDeque::new(),
                 generation: 1,
@@ -1024,6 +1055,7 @@ impl FrameStream {
             worker: Mutex::new(None),
             refilling: AtomicBool::new(false),
             allow_passthrough: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             capacity: 16,
             low_water: 8,
             channels,
@@ -1090,7 +1122,7 @@ impl TestQueueHandle {
             q.frames.push_back(StampedFrame {
                 generation: gen,
                 seq: idx as u64,
-                kind: BufferedFrame::Pcm(vec![sample_val; STEREO_FRAME_SIZE]),
+                kind: BufferedFrame::Pcm(vec![sample_val; STEREO_FRAME_SIZE], 2),
             });
         }
     }
@@ -1098,6 +1130,7 @@ impl TestQueueHandle {
 
 impl Drop for FrameStream {
     fn drop(&mut self) {
+        self.shared.cancelled.store(true, Ordering::Release);
         let mut q = self.shared.queue.lock();
         q.stopped = true;
         q.frames.clear();
@@ -1139,6 +1172,7 @@ fn decode_one_frame(
     match (mix_type, status) {
         (MixType::Passthrough(len), MixStatus::Live) => {
             opus_out.clear();
+            opus_out.reserve_exact(len);
             opus_out.extend_from_slice(&worker.opus_scratch[..len]);
             worker.was_passthrough = true;
             worker.state.passthrough = Passthrough::Active;
@@ -1147,6 +1181,7 @@ fn decode_one_frame(
         },
         (MixType::Passthrough(len), terminal) => {
             opus_out.clear();
+            opus_out.reserve_exact(len);
             opus_out.extend_from_slice(&worker.opus_scratch[..len]);
             worker.was_passthrough = true;
             worker.state.passthrough = Passthrough::Active;
@@ -1161,20 +1196,45 @@ fn decode_one_frame(
                 worker.clear_opus_history();
                 worker.was_passthrough = false;
             }
-            copy_symph_to_interleaved(&worker.symph_mix, pcm_out, n, channels);
-            (BufferedFrame::Pcm(std::mem::take(pcm_out)), None)
+            (pcm_frame(&worker.symph_mix, pcm_out, n, channels), None)
         },
         (MixType::MixedPcm(n), terminal) if n > 0 => {
             if worker.was_passthrough {
                 worker.clear_opus_history();
                 worker.was_passthrough = false;
             }
-            copy_symph_to_interleaved(&worker.symph_mix, pcm_out, n, channels);
-            (BufferedFrame::Pcm(std::mem::take(pcm_out)), Some(terminal))
+            (
+                pcm_frame(&worker.symph_mix, pcm_out, n, channels),
+                Some(terminal),
+            )
         },
         (_, MixStatus::Errored(e)) => (BufferedFrame::Errored(e), None),
         (_, MixStatus::Ended | MixStatus::NotReady) => (BufferedFrame::Ended, None),
     }
+}
+
+fn pcm_frame(
+    src: &AudioBuffer<f32>,
+    dst: &mut Vec<f32>,
+    frames: usize,
+    channels: usize,
+) -> BufferedFrame {
+    let frames = frames.min(src.frames());
+    let planes = src.planes();
+    let planes = planes.planes();
+    // A duplicated mono channel is stored once, preserving every sample exactly.
+    let stored_channels = if channels == 2
+        && planes[0][..frames]
+            .iter()
+            .zip(&planes[1][..frames])
+            .all(|(left, right)| left.to_bits() == right.to_bits())
+    {
+        1
+    } else {
+        channels
+    };
+    copy_symph_to_interleaved(src, dst, frames, stored_channels);
+    BufferedFrame::Pcm(std::mem::take(dst), stored_channels)
 }
 
 fn copy_symph_to_interleaved(
@@ -1204,10 +1264,11 @@ fn mix_interleaved_into_symph(
     let frames = (samples.len() / channels).min(target.frames());
     let mut planes = target.planes_mut();
     let plane_slices = planes.planes();
-    for ch in 0..channels.min(plane_slices.len()) {
-        let dst = &mut plane_slices[ch][..frames];
+    for (ch, plane) in plane_slices.iter_mut().enumerate() {
+        let source_ch = ch.min(channels - 1);
+        let dst = &mut plane[..frames];
         for (i, slot) in dst.iter_mut().enumerate() {
-            *slot += samples[i * channels + ch] * volume;
+            *slot += samples[i * channels + source_ch] * volume;
         }
     }
 }
@@ -1309,6 +1370,33 @@ mod tests {
     }
 
     #[test]
+    fn duplicated_channels_use_one_pcm_plane_without_audio_loss() {
+        let spec = SignalSpec::new_with_layout(SAMPLE_RATE_RAW as u32, Layout::Stereo);
+        let mut src = AudioBuffer::<f32>::new(MONO_FRAME_SIZE as u64, spec);
+        src.render_reserved(Some(MONO_FRAME_SIZE));
+        for plane in src.planes_mut().planes() {
+            for (i, sample) in plane.iter_mut().enumerate() {
+                *sample = i as f32 / MONO_FRAME_SIZE as f32;
+            }
+        }
+        let BufferedFrame::Pcm(samples, channels) =
+            pcm_frame(&src, &mut Vec::new(), MONO_FRAME_SIZE, 2)
+        else {
+            panic!()
+        };
+        assert_eq!(channels, 1);
+        assert_eq!(samples.len(), MONO_FRAME_SIZE);
+        assert_eq!(samples.capacity(), MONO_FRAME_SIZE);
+        let mut out = AudioBuffer::<f32>::new(MONO_FRAME_SIZE as u64, spec);
+        out.render_reserved(Some(MONO_FRAME_SIZE));
+        for plane in out.planes_mut().planes() {
+            plane.fill(0.0);
+        }
+        mix_interleaved_into_symph(&mut out, &samples, 1.0, channels);
+        assert_eq!(out.planes().planes(), src.planes().planes());
+    }
+
+    #[test]
     fn frame_slots_ceiling_division_and_clamping() {
         assert_eq!(frame_slots(Duration::from_millis(0)), 1);
         assert_eq!(frame_slots(Duration::from_millis(1)), 1);
@@ -1399,6 +1487,7 @@ mod tests {
             queue: Mutex::new(QueueInner {
                 frames: VecDeque::new(),
                 reserved_opus: false,
+                filling: false,
                 recycle_pcm: VecDeque::new(),
                 recycle_opus: VecDeque::new(),
                 generation: 2,
@@ -1407,6 +1496,7 @@ mod tests {
             worker: Mutex::new(None),
             refilling: AtomicBool::new(true),
             allow_passthrough: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             capacity: 16,
             low_water: 8,
             channels: 2,
@@ -1437,6 +1527,7 @@ mod tests {
                     kind: BufferedFrame::Errored(SymphoniaError::DecodeError("stale gen 1 error")),
                 }]),
                 reserved_opus: false,
+                filling: false,
                 recycle_pcm: VecDeque::new(),
                 recycle_opus: VecDeque::new(),
                 generation: 2,
@@ -1445,6 +1536,7 @@ mod tests {
             worker: Mutex::new(None),
             refilling: AtomicBool::new(true),
             allow_passthrough: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             capacity: 16,
             low_water: 8,
             channels: 2,
@@ -1516,6 +1608,7 @@ mod tests {
             queue: Mutex::new(QueueInner {
                 frames: VecDeque::new(),
                 reserved_opus: false,
+                filling: false,
                 recycle_pcm: VecDeque::new(),
                 recycle_opus: VecDeque::new(),
                 generation: 1,
@@ -1524,12 +1617,13 @@ mod tests {
             worker: Mutex::new(Some(DecodeWorker::new(parsed, DecodeState::default(), 2))),
             refilling: AtomicBool::new(false),
             allow_passthrough: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             capacity: 20,
             low_water: 10,
             channels: 2,
         });
         let mut s_b = FrameStream::test_with_shared(Arc::clone(&shared_b), 1, 2);
-        shared_b.maybe_spawn_refill(&pool);
+        shared_b.schedule_refill(&pool);
         enter.wait(); // Refill thread actively blocked inside read/decode.
 
         assert!(matches!(s_b.begin_seek(false), SeekPrep::UnseekableBusy));
@@ -1575,6 +1669,21 @@ mod tests {
         .unwrap();
         while stream.shared.refilling.load(Ordering::Acquire) {
             std::thread::yield_now();
+        }
+
+        {
+            let q = stream.shared.queue.lock();
+            let mut bytes = 0;
+            let mut slots = 0;
+            for frame in &q.frames {
+                if let BufferedFrame::Opus(packet) = &frame.kind {
+                    bytes += packet.capacity();
+                    slots += 1;
+                    assert_eq!(packet.capacity(), packet.len());
+                }
+            }
+            assert!(slots > 0);
+            assert!(bytes < slots * VOICE_PACKET_MAX);
         }
 
         let mut mix = AudioBuffer::new(
@@ -1707,6 +1816,7 @@ mod tests {
             queue: Mutex::new(QueueInner {
                 frames: VecDeque::new(),
                 reserved_opus: false,
+                filling: false,
                 recycle_pcm: VecDeque::new(),
                 recycle_opus: VecDeque::new(),
                 generation: 1,
@@ -1715,6 +1825,7 @@ mod tests {
             worker: Mutex::new(None),
             refilling: AtomicBool::new(false),
             allow_passthrough: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             capacity: 16,
             low_water: 8,
             channels: 2,
@@ -1778,9 +1889,10 @@ mod tests {
                 assert!(matches!(frame, BufferedFrame::Opus(_)));
                 assert!(worker.raw_opus_history.len() <= OPUS_HISTORY_LEN);
             } else {
-                let BufferedFrame::Pcm(cand) = frame else {
+                let BufferedFrame::Pcm(cand, ch) = frame else {
                     panic!("expected Pcm after transition")
                 };
+                assert_eq!(ch, 2);
                 if f == 32 || f == 47 {
                     let ref_sq: f64 = ref_frame.iter().map(|&r| f64::from(r).powi(2)).sum();
                     let e: f64 = ref_frame
@@ -1839,6 +1951,7 @@ mod tests {
             queue: Mutex::new(QueueInner {
                 frames,
                 reserved_opus: false,
+                filling: false,
                 recycle_pcm: VecDeque::with_capacity(capacity + 4),
                 recycle_opus: VecDeque::with_capacity(capacity + OPUS_HISTORY_LEN * 2 + 4),
                 generation: 1,
@@ -1847,6 +1960,7 @@ mod tests {
             worker: Mutex::new(None),
             refilling: AtomicBool::new(false),
             allow_passthrough: AtomicBool::new(true),
+            cancelled: AtomicBool::new(false),
             capacity,
             low_water: (capacity / 2).max(1),
             channels: 2,

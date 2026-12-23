@@ -10,8 +10,16 @@ use crate::{
     Config,
 };
 use flume::Sender;
+use parking_lot::Mutex;
 use rusty_pool::ThreadPool;
-use std::{result::Result as StdResult, sync::Arc, time::Duration};
+use std::{
+    cmp::Ordering,
+    collections::BinaryHeap,
+    fmt,
+    result::Result as StdResult,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use symphonia_core::{
     errors::{Error as SymphError, Result as SymphResult},
     formats::{SeekMode, SeekTo, SeekedTo},
@@ -27,20 +35,102 @@ pub struct SeekParams {
     pub initial_passthrough: bool,
 }
 
+struct SourceJob {
+    deadline: Instant,
+    run: Box<dyn FnOnce() + Send>,
+}
+
+impl PartialEq for SourceJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline
+    }
+}
+impl Eq for SourceJob {}
+impl PartialOrd for SourceJob {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SourceJob {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.deadline.cmp(&self.deadline)
+    }
+}
+
 #[derive(Clone)]
 pub struct BlockyTaskPool {
     pool: ThreadPool,
+    cpu_pool: ThreadPool,
+    source_jobs: Arc<Mutex<BinaryHeap<SourceJob>>>,
     handle: Handle,
 }
 
+impl fmt::Debug for BlockyTaskPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockyTaskPool").finish_non_exhaustive()
+    }
+}
+
 impl BlockyTaskPool {
+    #[cfg(test)]
     pub fn new(handle: Handle) -> Self {
+        let pool = ThreadPool::new(0, 64, Duration::from_secs(5));
         Self {
-            pool: ThreadPool::new(0, 64, Duration::from_secs(5)),
+            cpu_pool: pool.clone(),
+            source_jobs: Arc::default(),
+            pool,
             handle,
         }
     }
 
+    pub(crate) fn shared(handle: Handle) -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        // Keep CPU-heavy source work near hardware concurrency, with a second worker even
+        // on a single-core host so a waiting source cannot occupy the only worker.
+        Self {
+            pool: ThreadPool::new(0, cores.max(2), Duration::from_secs(5)),
+            cpu_pool: ThreadPool::new(0, cores, Duration::from_secs(5)),
+            source_jobs: Arc::default(),
+            handle,
+        }
+    }
+
+    pub(crate) fn with_handle(mut self, handle: Handle) -> Self {
+        self.handle = handle;
+        self
+    }
+
+    pub(crate) fn execute_cpu(&self, job: impl FnOnce() + Send + 'static) {
+        self.cpu_pool.execute(job);
+    }
+
+    pub(crate) fn execute_source(&self, deadline: Instant, job: impl FnOnce() + Send + 'static) {
+        self.source_jobs.lock().push(SourceJob {
+            deadline,
+            run: Box::new(job),
+        });
+        let jobs = Arc::clone(&self.source_jobs);
+        self.pool.execute(move || {
+            let job = jobs.lock().pop();
+            if let Some(job) = job {
+                (job.run)();
+            }
+        });
+    }
+
+    fn execute_input(
+        &self,
+        callback: Sender<MixerInputResultMessage>,
+        job: impl FnOnce() + Send + 'static,
+    ) {
+        self.execute_source(Instant::now(), move || {
+            if !callback.is_disconnected() {
+                crate::input::with_read_cancellation(move || callback.is_disconnected(), job);
+            }
+        });
+    }
+
+    #[cfg(test)]
     pub fn execute_job<F: FnOnce() + Send + 'static>(&self, job: F) {
         self.pool.execute(job);
     }
@@ -54,7 +144,7 @@ impl BlockyTaskPool {
         initial_passthrough: bool,
     ) {
         let pool_clone = self.clone();
-        self.pool.execute(move || {
+        self.execute_input(callback.clone(), move || {
             if let Some(ready) =
                 into_ready_input(&pool_clone, parsed, &config, initial_passthrough, &callback)
             {
@@ -98,7 +188,7 @@ impl BlockyTaskPool {
                         );
                     });
                 } else {
-                    self.pool.execute(move || {
+                    self.execute_input(callback.clone(), move || {
                         let out = lazy.create();
                         far_pool.send_to_parse(
                             out,
@@ -159,7 +249,7 @@ impl BlockyTaskPool {
     ) {
         let pool_clone = self.clone();
 
-        self.pool.execute(move || {
+        self.execute_input(callback.clone(), move || {
             match input.promote(config.codec_registry, config.format_registry) {
                 Ok(LiveInput::Parsed(parsed)) => match seek_time {
                     // If seek time is zero, then wipe it out.
@@ -213,7 +303,7 @@ impl BlockyTaskPool {
         } = params;
         let pool_clone = self.clone();
 
-        self.pool.execute(move || match rec {
+        self.execute_input(callback.clone(), move || match rec {
             Some(rec) if (!input.supports_backseek) && backseek_needed => {
                 pool_clone.create(
                     callback,
@@ -312,5 +402,39 @@ fn seek_to_duration(seek_time: &SeekTo) -> Option<Duration> {
             (secs > 0.0 && secs.is_finite()).then(|| Duration::from_secs_f64(secs))
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn refills_with_earlier_deadlines_run_first() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let pool = BlockyTaskPool {
+            pool: ThreadPool::new(0, 1, Duration::from_secs(5)),
+            cpu_pool: ThreadPool::new(0, 1, Duration::from_secs(5)),
+            source_jobs: Arc::default(),
+            handle: runtime.handle().clone(),
+        };
+        let gate = Arc::new(Barrier::new(2));
+        let worker = Arc::clone(&gate);
+        pool.execute_job(move || {
+            worker.wait();
+        });
+        let (tx, rx) = flume::bounded(3);
+        let now = Instant::now();
+        for n in [3u64, 1, 2] {
+            let tx = tx.clone();
+            pool.execute_source(now + Duration::from_secs(n), move || {
+                tx.send(n).unwrap();
+            });
+        }
+        gate.wait();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), 2);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), 3);
     }
 }

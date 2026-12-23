@@ -1,6 +1,6 @@
 use super::message::*;
 use flume::{Receiver, Sender};
-use tracing::{instrument, trace};
+use tracing::{error, instrument, trace};
 
 #[derive(Debug, Clone)]
 pub struct DisposalThread(Sender<DisposalMessage>);
@@ -25,7 +25,7 @@ impl DisposalThread {
     }
 
     pub(super) fn dispose(&self, message: DisposalMessage) {
-        drop(self.0.send(message));
+        drop(self.0.try_send(message));
     }
 }
 
@@ -40,5 +40,9 @@ impl DisposalThread {
     reason = "spawned on background thread, must take by value"
 )]
 fn runner(mix_rx: Receiver<DisposalMessage>) {
-    while mix_rx.recv().is_ok() {}
+    while let Ok(message) = mix_rx.recv() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(message))).is_err() {
+            error!("track destructor panicked");
+        }
+    }
 }

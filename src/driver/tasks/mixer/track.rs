@@ -11,6 +11,7 @@ pub struct InternalTrack {
     pub(crate) mix_state: DecodeState,
     pub(crate) position: Duration,
     pub(crate) play_time: Duration,
+    pub(crate) frames_this_tick: usize,
     pub(crate) commands: Receiver<TrackCommand>,
     pub(crate) loops: LoopState,
     pub(crate) callbacks: Callbacks,
@@ -32,6 +33,7 @@ impl<'a> InternalTrack {
             mix_state: DecodeState::default(),
             position: Duration::default(),
             play_time: Duration::default(),
+            frames_this_tick: 0,
             commands: receiver,
             loops: track.loops,
             callbacks: Callbacks::default(),
@@ -159,6 +161,7 @@ impl<'a> InternalTrack {
     pub(crate) fn step_frame(&mut self) {
         self.position += TIMESTEP_LENGTH;
         self.play_time += TIMESTEP_LENGTH;
+        self.frames_this_tick += 1;
     }
 
     pub(crate) fn should_check_input(&self) -> bool {

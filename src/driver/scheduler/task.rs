@@ -173,10 +173,11 @@ impl ParkedMixer {
     /// As we init our UDP sockets as non-blocking via Tokio -> `into_std`, it is
     /// safe to call UDP packet sends like this.
     pub fn tick_and_keepalive(&mut self, now: Instant) -> Result<(), ()> {
-        let mut events_failure = self.mixer.fire_event(EventMessage::Tick).is_err();
-        if !self.mixer.tracks.is_empty() {
-            events_failure |= self.mixer.audio_commands_events().is_err();
-        }
+        let mut events_failure = if self.mixer.tracks.is_empty() {
+            self.mixer.fire_event(EventMessage::Tick).is_err()
+        } else {
+            self.mixer.audio_commands_events().is_err()
+        };
 
         let ka_err = self
             .mixer

@@ -5,6 +5,7 @@ use futures::{future::Either, stream::FuturesUnordered, FutureExt, StreamExt};
 use parking_lot::Mutex;
 use ringbuf::{storage::Heap, traits::*, *};
 use std::{
+    cell::RefCell,
     io::{
         Error as IoError, ErrorKind as IoErrorKind, Read, Result as IoResult, Seek, SeekFrom, Write,
     },
@@ -12,10 +13,42 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const ADAPTER_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+// Demuxing is synchronous. A worker can cancel its adapter wait without abandoning a partially
+// consumed packet and reusing that demuxer afterward.
+thread_local! {
+    static READ_CANCELLED: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_read_cancellation<R>(
+    cancelled: impl Fn() -> bool + 'static,
+    job: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<Box<dyn Fn() -> bool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READ_CANCELLED.with(|current| current.replace(self.0.take()));
+        }
+    }
+    let _restore =
+        Restore(READ_CANCELLED.with(|current| current.replace(Some(Box::new(cancelled)))));
+    job()
+}
+
+fn check_read_cancelled() -> IoResult<()> {
+    if READ_CANCELLED.with(|cancelled| cancelled.borrow().as_ref().is_some_and(|check| check())) {
+        return Err(IoError::new(
+            IoErrorKind::ConnectionAborted,
+            "audio input cancelled",
+        ));
+    }
+    Ok(())
+}
+
 use symphonia_core::io::MediaSource;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt},
@@ -226,17 +259,31 @@ impl AsyncAdapterStream {
         op: Operation,
         timeout: Duration,
     ) -> IoResult<Option<AdapterResponse>> {
+        let cancellation_enabled = READ_CANCELLED.with(|cancelled| cancelled.borrow().is_some());
         loop {
+            check_read_cancelled()?;
             let msg = if op.will_block() {
-                match self.resp_rx.recv_timeout(timeout) {
-                    Ok(m) => Some(m),
-                    Err(RecvTimeoutError::Disconnected) => None,
-                    Err(RecvTimeoutError::Timeout) => {
-                        return Err(IoError::new(
-                            IoErrorKind::TimedOut,
-                            "async media source timed out waiting for data",
-                        ));
-                    },
+                let start = Instant::now();
+                loop {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    let wait = if cancellation_enabled {
+                        remaining.min(Duration::from_millis(25))
+                    } else {
+                        remaining
+                    };
+                    match self.resp_rx.recv_timeout(wait) {
+                        Ok(m) => break Some(m),
+                        Err(RecvTimeoutError::Disconnected) => break None,
+                        Err(RecvTimeoutError::Timeout) => {
+                            check_read_cancelled()?;
+                            if start.elapsed() >= timeout {
+                                return Err(IoError::new(
+                                    IoErrorKind::TimedOut,
+                                    "async media source timed out waiting for data",
+                                ));
+                            }
+                        },
+                    }
                 }
             } else {
                 self.resp_rx.try_recv().ok()
@@ -473,6 +520,39 @@ pub trait AsyncMediaSource: AsyncRead + AsyncSeek + Send + Sync + Unpin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_interrupts_a_stalled_adapter_wait() {
+        let (_bytes_in, bytes_out) = SharedRb::<Heap<u8>>::new(64).split();
+        let (req_tx, _req_rx) = flume::unbounded();
+        let (_resp_tx, resp_rx) = flume::unbounded();
+        let stream = AsyncAdapterStream {
+            bytes_out: Mutex::new(bytes_out),
+            can_seek: false,
+            consumer_pos: 0,
+            finalised: AtomicBool::new(false),
+            bytes_known_present: AtomicBool::new(false),
+            req_tx,
+            resp_rx,
+            notify_tx: Arc::new(Notify::new()),
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            flag.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        let err = with_read_cancellation(
+            move || cancelled.load(Ordering::Acquire),
+            || stream.handle_messages(Operation::Read { block: true }),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), IoErrorKind::ConnectionAborted);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        cancel.join().unwrap();
+    }
 
     #[test]
     fn stalled_adapter_wait_times_out_instead_of_hanging() {

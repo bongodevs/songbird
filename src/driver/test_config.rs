@@ -54,6 +54,7 @@ impl OutputMessage {
 pub enum OutputMode {
     Raw(Sender<TickMessage<OutputMessage>>),
     Rtp(Sender<TickMessage<Vec<u8>>>),
+    TimedRtp(Sender<(std::time::Instant, Option<u16>)>),
 }
 
 #[allow(dead_code)]

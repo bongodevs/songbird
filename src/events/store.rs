@@ -176,6 +176,7 @@ impl GlobalEvents {
         events: &mut [EventStore],
         states: &mut [TrackState],
         handles: &mut [TrackHandle],
+        clock_updated: &[bool],
     ) {
         // Global timed events
         self.time += TIMESTEP_LENGTH;
@@ -190,7 +191,9 @@ impl GlobalEvents {
         // Local timed events
         for (i, state) in states.iter_mut().enumerate() {
             if state.playing.is_playing() && state.ready == ReadyState::Playable {
-                state.step_frame();
+                if !clock_updated[i] {
+                    state.step_frame();
+                }
 
                 let event_store = events
                     .get_mut(i)
@@ -259,5 +262,63 @@ impl GlobalEvents {
         for indices in self.awaiting_tick.values_mut() {
             indices.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        input::Input,
+        tracks::{PlayMode, Track},
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct CountTicks(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl EventHandler for CountTicks {
+        async fn act(&self, _: &EventContext<'_>) -> Option<Event> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_track_clock_does_not_fire_playback_events_until_recovery() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let (handle, _) = Track::from(Input::from(Vec::<u8>::new())).into_context();
+        let mut handles = [handle];
+        let mut states = [TrackState {
+            playing: PlayMode::Play,
+            ready: ReadyState::Playable,
+            ..TrackState::default()
+        }];
+        let mut events = [EventStore::new_local()];
+        events[0].add_event(
+            EventData::new(
+                Event::Periodic(TIMESTEP_LENGTH, None),
+                CountTicks(Arc::clone(&count)),
+            ),
+            Duration::ZERO,
+        );
+        let mut global = GlobalEvents::default();
+        for _ in 0..150 {
+            global
+                .tick(&mut events, &mut states, &mut handles, &[true])
+                .await;
+        }
+        assert_eq!(states[0].position, Duration::ZERO);
+        assert_eq!(states[0].play_time, Duration::ZERO);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        global
+            .tick(&mut events, &mut states, &mut handles, &[false])
+            .await;
+        assert_eq!(states[0].position, TIMESTEP_LENGTH);
+        assert_eq!(states[0].play_time, TIMESTEP_LENGTH);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
     }
 }

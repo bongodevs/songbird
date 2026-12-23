@@ -13,6 +13,7 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
     let mut events: Vec<EventStore> = vec![];
     let mut states: Vec<TrackState> = vec![];
     let mut handles: Vec<TrackHandle> = vec![];
+    let mut clock_updated = Vec::new();
 
     while let Ok(msg) = evt_rx.recv_async().await {
         match msg {
@@ -49,6 +50,7 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
                 events.push(store);
                 states.push(state);
                 handles.push(handle);
+                clock_updated.push(false);
 
                 info!("Event state for track {} added", events.len());
             },
@@ -82,6 +84,14 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
                         // Currently, only Tick should fire time events.
                         state.position = pos;
                     },
+                    TrackStateChange::Clock {
+                        position,
+                        play_time,
+                    } => {
+                        state.position = position;
+                        state.play_time = play_time;
+                        clock_updated[i] = true;
+                    },
                     TrackStateChange::Loops(loops, user_set) => {
                         state.loops = loops;
                         if !user_set {
@@ -91,6 +101,7 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
                     TrackStateChange::Total(new) => {
                         // Massive, unprecedented state changes.
                         *state = new;
+                        clock_updated[i] = true;
                     },
                     TrackStateChange::Ready(ready_state) => {
                         state.ready = ready_state;
@@ -113,10 +124,14 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
                 events.clear();
                 states.clear();
                 handles.clear();
+                clock_updated.clear();
             },
             EventMessage::Tick => {
                 // NOTE: this should fire saved up blocks of state change evts.
-                global.tick(&mut events, &mut states, &mut handles).await;
+                global
+                    .tick(&mut events, &mut states, &mut handles, &clock_updated)
+                    .await;
+                clock_updated.fill(false);
 
                 let mut i = 0;
                 while i < states.len() {
@@ -126,6 +141,7 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
                         events.swap_remove(i);
                         states.swap_remove(i);
                         handles.swap_remove(i);
+                        clock_updated.swap_remove(i);
                     } else {
                         i += 1;
                     }

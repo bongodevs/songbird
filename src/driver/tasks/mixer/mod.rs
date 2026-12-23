@@ -1,12 +1,12 @@
 mod frame_stream;
 pub mod mix_logic;
 mod pool;
+pub(crate) use pool::BlockyTaskPool;
 mod result;
 pub mod state;
 pub mod track;
 mod util;
 
-use pool::*;
 use result::*;
 use state::*;
 pub use track::*;
@@ -95,6 +95,7 @@ pub struct Mixer {
 
     pub tracks: Vec<InternalTrack>,
     track_handles: Vec<TrackHandle>,
+    track_actions: Vec<Action>,
 
     sample_buffer: SampleBuffer<f32>,
     symph_mix: AudioBuffer<f32>,
@@ -111,6 +112,12 @@ pub struct Mixer {
 
     #[cfg(test)]
     raw_msg: Option<OutputMessage>,
+}
+
+impl Drop for Mixer {
+    fn drop(&mut self) {
+        self.retire_tracks();
+    }
 }
 
 fn new_encoder(bitrate: Bitrate, mix_mode: MixMode) -> Result<OpusEncoder> {
@@ -138,11 +145,15 @@ impl Mixer {
         let tracks = Vec::with_capacity(usize::from(1.max(config.preallocated_tracks)));
         let track_handles = Vec::with_capacity(usize::from(1.max(config.preallocated_tracks)));
 
-        let thread_pool = BlockyTaskPool::new(async_handle);
+        let scheduler = config.get_scheduler();
+        let thread_pool = scheduler.decode_pool(async_handle);
 
         let symph_layout = config.mix_mode.symph_layout();
 
-        let disposer = config.disposer.clone().unwrap_or_default();
+        let disposer = config
+            .disposer
+            .clone()
+            .unwrap_or_else(|| scheduler.disposer());
         let config = config.into();
 
         let sample_buffer = SampleBuffer::<f32>::new(
@@ -187,6 +198,7 @@ impl Mixer {
 
             tracks,
             track_handles,
+            track_actions: Vec::new(),
 
             sample_buffer,
             symph_mix,
@@ -256,8 +268,7 @@ impl Mixer {
         let error = match msg {
             MixerMessage::AddTrack(t) => self.add_track(*t),
             MixerMessage::SetTrack(t) => {
-                self.tracks.clear();
-                self.track_handles.clear();
+                self.retire_tracks();
                 self.filter_ring.clear();
                 self.crossfade = None;
                 for filter in &mut self.filters {
@@ -468,6 +479,19 @@ impl Mixer {
         Ok(())
     }
 
+    fn retire_track(disposer: &DisposalThread, track: InternalTrack, handle: TrackHandle) {
+        if let InputState::Ready(ReadyInput::Async(stream), _) = &track.input {
+            stream.cancel();
+        }
+        disposer.dispose(DisposalMessage::Track(Box::new(track), handle));
+    }
+
+    fn retire_tracks(&mut self) {
+        for (track, handle) in self.tracks.drain(..).zip(self.track_handles.drain(..)) {
+            Self::retire_track(&self.disposer, track, handle);
+        }
+    }
+
     // rebuilds the event thread's view of each track, in event of a full rebuild.
     #[inline]
     fn rebuild_tracks(&mut self) -> Result<()> {
@@ -489,16 +513,22 @@ impl Mixer {
         // Apply user commands.
         let mixer_has_filters = self.has_active_filters();
         let has_crossfade = self.crossfade.is_some();
-        let mut actions = Vec::with_capacity(self.tracks.len());
+        self.track_actions.clear();
         for (i, track) in self.tracks.iter_mut().enumerate() {
-            actions.push(track.process_commands(i, &self.interconnect));
+            self.track_actions
+                .push(track.process_commands(i, &self.interconnect));
         }
         let playing_ct = self
             .tracks
             .iter()
             .filter(|t| t.playing.is_playing())
             .count();
-        for (i, (track, action)) in self.tracks.iter_mut().zip(actions).enumerate() {
+        for (i, (track, action)) in self
+            .tracks
+            .iter_mut()
+            .zip(self.track_actions.drain(..))
+            .enumerate()
+        {
             let initial_passthrough = !mixer_has_filters
                 && !has_crossfade
                 && playing_ct <= 1
@@ -558,18 +588,28 @@ impl Mixer {
 
             if track.playing.is_done() {
                 let p_state = track.playing.clone();
-                let to_drop = self.tracks.swap_remove(i);
-                self.disposer
-                    .dispose(DisposalMessage::Track(Box::new(to_drop)));
-
-                let to_drop = self.track_handles.swap_remove(i);
-                self.disposer.dispose(DisposalMessage::Handle(to_drop));
+                let track = self.tracks.swap_remove(i);
+                let handle = self.track_handles.swap_remove(i);
+                Self::retire_track(&self.disposer, track, handle);
 
                 self.fire_event(EventMessage::ChangeState(
                     i,
                     TrackStateChange::Mode(p_state),
                 ))?;
             } else {
+                let expected = usize::from(
+                    track.playing.is_playing() && track.input.ready_state() == ReadyState::Playable,
+                );
+                if track.frames_this_tick != expected && !self.prevent_events {
+                    self.interconnect.events.send(EventMessage::ChangeState(
+                        i,
+                        TrackStateChange::Clock {
+                            position: track.position,
+                            play_time: track.play_time,
+                        },
+                    ))?;
+                }
+                track.frames_this_tick = 0;
                 i += 1;
             }
         }
@@ -586,10 +626,13 @@ impl Mixer {
     pub(crate) fn test_signal_empty_tick(&self) {
         match &self.config.override_connection {
             Some(OutputMode::Raw(tx)) => {
-                drop(tx.send(crate::driver::test_config::TickMessage::NoEl))
+                drop(tx.send(crate::driver::test_config::TickMessage::NoEl));
             },
             Some(OutputMode::Rtp(tx)) => {
-                drop(tx.send(crate::driver::test_config::TickMessage::NoEl))
+                drop(tx.send(crate::driver::test_config::TickMessage::NoEl));
+            },
+            Some(OutputMode::TimedRtp(tx)) => {
+                let _ = tx.send((Instant::now(), None));
             },
             None => {},
         }
@@ -621,7 +664,9 @@ impl Mixer {
             self.symph_mix.render_reserved(Some(MONO_FRAME_SIZE));
             self.resample_scratch.clear();
             let out = self.mix_tracks(packet);
-            self.sample_buffer.copy_interleaved_typed(&self.symph_mix);
+            if matches!(out, MixType::MixedPcm(n) if n > 0) {
+                self.sample_buffer.copy_interleaved_typed(&self.symph_mix);
+            }
             out
         };
         if self.config.async_frame_buffering {
@@ -802,7 +847,10 @@ impl Mixer {
         };
 
         #[cfg(test)]
-        if let Some(OutputMode::Rtp(tx)) = &self.config.override_connection {
+        if let Some(OutputMode::TimedRtp(tx)) = &self.config.override_connection {
+            let sequence = u16::from_be_bytes([packet[2], packet[3]]);
+            let _ = tx.send((Instant::now(), Some(sequence)));
+        } else if let Some(OutputMode::Rtp(tx)) = &self.config.override_connection {
             // Test mode: send unencrypted (compressed) packets to local receiver.
             drop(tx.send(packet.to_vec().into()));
         } else {

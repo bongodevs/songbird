@@ -21,8 +21,10 @@ fn advance_deadline(deadline: &mut Instant) {
         std::thread::sleep(wait);
         *deadline += TIMESTEP_LENGTH;
     } else if now.saturating_duration_since(*deadline) > TIMESTEP_LENGTH * 2 {
-        // Avoid catch-up RTP bursts after an upstream stall.
-        *deadline = now + TIMESTEP_LENGTH;
+        // Resume on the original cadence after a missed deadline.
+        let late = now.saturating_duration_since(*deadline);
+        let remainder = Duration::from_nanos((late.as_nanos() % TIMESTEP_LENGTH.as_nanos()) as u64);
+        *deadline = now + TIMESTEP_LENGTH.saturating_sub(remainder);
     } else {
         *deadline += TIMESTEP_LENGTH;
     }
@@ -144,6 +146,7 @@ pub struct Live {
 
     deadline: Instant,
     start_of_work: Option<Instant>,
+    last_overrun: Option<TaskId>,
 
     id: WorkerId,
     config: Config,
@@ -174,6 +177,7 @@ impl Live {
             .min(PACKETS_PER_BLOCK);
 
         let packets = vec![packet_block(block_size)];
+        let deadline = global_stats.initial_deadline();
 
         Self {
             packets,
@@ -182,8 +186,9 @@ impl Live {
             ids: Vec::with_capacity(to_prealloc),
             to_cull: Vec::with_capacity(to_prealloc),
 
-            deadline: Instant::now(),
+            deadline,
             start_of_work: None,
+            last_overrun: None,
 
             id,
             config,
@@ -244,6 +249,7 @@ impl Live {
         }
 
         let end_of_work = pre_pkt_time;
+        let mut migration = None;
 
         if let Some(start_of_work) = self.start_of_work {
             let ns_cost = self.stats.store_compute_cost(end_of_work - start_of_work);
@@ -252,7 +258,27 @@ impl Live {
                 && ns_cost >= RESCHEDULE_THRESHOLD
                 && self.ids.len() > 1
             {
-                self.offload_mixer(worst_task.0, worst_task.1);
+                let id = self.ids[worst_task.0];
+                let buffered = self.tasks[worst_task.0].config.async_frame_buffering;
+                // A single scheduling delay does not establish that a buffered mixer is expensive.
+                if !buffered || self.last_overrun == Some(id) {
+                    self.last_overrun = None;
+                    let workers = self.global_stats.worker_threads();
+                    let cores =
+                        std::thread::available_parallelism().map_or(1, NonZeroUsize::get) as u64;
+                    let has_room = self.config.strategy.task_limit().is_none_or(|limit| {
+                        self.global_stats.live_mixers() < workers.saturating_mul(limit as u64)
+                    });
+                    // A migration cannot improve service if every worker is full and CPUs
+                    // are already shared. Keep the mixer's established pacing in that case.
+                    if !buffered || workers < cores || has_room {
+                        migration = Some(worst_task);
+                    }
+                } else {
+                    self.last_overrun = Some(id);
+                }
+            } else {
+                self.last_overrun = None;
             }
         }
 
@@ -280,7 +306,7 @@ impl Live {
             if *packet_len == 0 {
                 mixer.test_signal_empty_tick();
             }
-            advance_rtp_counters(packet);
+            advance_rtp_counters(packet, *packet_len > 0);
         }
 
         for (i, mixer) in self.tasks.iter_mut().enumerate() {
@@ -290,6 +316,13 @@ impl Live {
             rebuild_if_err(mixer, res, &mut self.to_cull, i);
         }
 
+        // Retire a mixer only after sending its prepared packet. Moving a packet header
+        // before transmission would discard audio and leave the replacement payload stale.
+        if let Some((idx, cost)) = migration {
+            if !self.to_cull[idx] {
+                self.offload_mixer(idx, cost);
+            }
+        }
         true
     }
 
@@ -455,6 +488,8 @@ impl Live {
         if let Some((id, mut parked)) = self.remove_task(idx) {
             self.global_stats.move_mixer_to_idle();
             parked.last_cost = Some(cost);
+            #[cfg(test)]
+            self.global_stats.record_migration();
             _ = self
                 .tx
                 .send(SchedulerMessage::Overspill(self.id, id, parked));
@@ -505,11 +540,14 @@ impl Live {
     fn add_task(&mut self, task: ParkedMixer, id: TaskId, activation_time: Instant) {
         let idx = self.ids.len();
 
-        let elapsed = task.park_time - activation_time;
-
-        let samples_f64 = elapsed.as_secs_f64() * (SAMPLE_RATE_RAW as f64);
-        let mod_samples = (samples_f64 as u64) as u32;
-        let rtp_timestamp = task.rtp_timestamp.wrapping_add(mod_samples);
+        let rtp_timestamp = if task.last_cost.is_some() {
+            // A migration carries the timestamp of the next audio frame already.
+            task.rtp_timestamp
+        } else {
+            let elapsed = activation_time.saturating_duration_since(task.park_time);
+            let samples = (elapsed.as_secs_f64() * SAMPLE_RATE_RAW as f64) as u64;
+            task.rtp_timestamp.wrapping_add(samples as u32)
+        };
 
         self.ids.push(id);
         self.tasks.push(task.mixer);
@@ -556,18 +594,19 @@ impl Live {
     #[inline]
     pub fn add_task_direct(&mut self, task: Mixer, id: TaskId) {
         let id_0 = id.get();
+        let now = Instant::now();
         self.add_task(
             ParkedMixer {
                 mixer: Box::new(task),
                 ssrc: id_0 as u32,
                 rtp_sequence: id_0 as u16,
                 rtp_timestamp: id_0 as u32,
-                park_time: Instant::now(),
+                park_time: now,
                 last_cost: None,
                 cull_handle: None,
             },
             id,
-            Instant::now(),
+            now,
         );
     }
 
@@ -676,13 +715,17 @@ fn get_memory_indices(idx: usize) -> (usize, usize) {
 }
 
 #[inline]
-fn advance_rtp_counters(packet: &mut [u8]) {
+fn advance_rtp_counters(packet: &mut [u8], sent: bool) {
     let mut rtp = MutableRtpPacket::new(packet).expect(
         "FATAL: Too few bytes in self.packet for RTP header.\
             (Blame: VOICE_PACKET_MAX?)",
     );
-    rtp.set_sequence(rtp.get_sequence() + 1);
-    rtp.set_timestamp(rtp.get_timestamp() + MONO_FRAME_SIZE as u32);
+    if sent {
+        let sequence: u16 = rtp.get_sequence().into();
+        rtp.set_sequence(sequence.wrapping_add(1).into());
+    }
+    let timestamp: u32 = rtp.get_timestamp().into();
+    rtp.set_timestamp(timestamp.wrapping_add(MONO_FRAME_SIZE as u32).into());
 }
 
 /// Structured slightly confusingly: we only want to even access `cull_markers`
@@ -710,6 +753,70 @@ mod test {
     use super::*;
     use crate::driver::test_impls::*;
     use tokio::runtime::Handle;
+
+    #[test]
+    fn silent_ticks_advance_timestamp_without_skipping_rtp_sequence() {
+        let mut packet = packet_block(1);
+        let mut rtp = MutableRtpPacket::new(&mut packet).unwrap();
+        rtp.set_sequence(u16::MAX.into());
+        rtp.set_timestamp(0u32.into());
+        advance_rtp_counters(&mut packet, false);
+        let rtp = RtpPacket::new(&packet).unwrap();
+        assert_eq!(rtp.get_sequence(), u16::MAX.into());
+        assert_eq!(rtp.get_timestamp(), (MONO_FRAME_SIZE as u32).into());
+        advance_rtp_counters(&mut packet, true);
+        let rtp = RtpPacket::new(&packet).unwrap();
+        assert_eq!(rtp.get_sequence(), 0u16.into());
+        assert_eq!(rtp.get_timestamp(), (2 * MONO_FRAME_SIZE as u32).into());
+    }
+
+    #[tokio::test]
+    async fn migration_delivers_prepared_packets_and_preserves_rtp_clock() {
+        use crate::driver::test_config::{OutputMode, TickMessage};
+        let (mut first, first_listeners) = Mixer::test_with_float(1, Handle::current(), false);
+        let (mut second, second_listeners) = Mixer::test_with_float(1, Handle::current(), false);
+        let (first_tx, first_rx) = flume::bounded(2);
+        let (second_tx, second_rx) = flume::bounded(2);
+        Arc::make_mut(&mut first.config).override_connection = Some(OutputMode::Rtp(first_tx));
+        Arc::make_mut(&mut second.config).override_connection = Some(OutputMode::Rtp(second_tx));
+        let (mut sched, _listeners) = MockScheduler::from_mixers(
+            None,
+            vec![(first, first_listeners), (second, second_listeners)],
+        );
+        for _ in 0..2 {
+            sched.stats.add_idle_mixer();
+            sched.stats.move_mixer_to_live();
+            sched.local.add_mixer();
+        }
+        // Force an over-budget tick without relying on host scheduling delays.
+        sched.core.start_of_work = Some(Instant::now().checked_sub(TIMESTEP_LENGTH).unwrap());
+        assert!(sched.core.run_once());
+        let TickMessage::El(first_packet) = first_rx.try_recv().unwrap() else {
+            panic!("first mixer lost its frame")
+        };
+        let TickMessage::El(second_packet) = second_rx.try_recv().unwrap() else {
+            panic!("second mixer lost its frame")
+        };
+        let SchedulerMessage::Overspill(_, id, parked) = sched.rx.try_recv().unwrap() else {
+            panic!("expected migration")
+        };
+        let sent = RtpPacket::new(if id.get() == 0 {
+            &first_packet
+        } else {
+            &second_packet
+        })
+        .unwrap();
+        let sequence: u16 = sent.get_sequence().into();
+        let timestamp: u32 = sent.get_timestamp().into();
+        assert_eq!(parked.rtp_sequence, sequence.wrapping_add(1));
+        let next_timestamp = timestamp.wrapping_add(MONO_FRAME_SIZE as u32);
+        assert_eq!(parked.rtp_timestamp, next_timestamp);
+        sched
+            .core
+            .add_task(parked, id, Instant::now() + Duration::from_secs(1));
+        let rtp = RtpPacket::new(&sched.core.packets[0][VOICE_PACKET_MAX..]).unwrap();
+        assert_eq!(rtp.get_timestamp(), next_timestamp.into());
+    }
 
     fn rtp_has_index(pkt: &[u8], sentinel_val: u16) {
         let rtp = RtpPacket::new(pkt).unwrap();
