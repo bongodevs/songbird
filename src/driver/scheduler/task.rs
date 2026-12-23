@@ -144,6 +144,7 @@ impl ParkedMixer {
                 self.rtp_sequence = random::<u16>();
                 self.rtp_timestamp = random::<u32>();
                 self.mixer.conn_active = Some(conn);
+                self.mixer.init_conn_diag(ssrc);
                 self.mixer.update_keepalive(ssrc);
 
                 Ok(false)

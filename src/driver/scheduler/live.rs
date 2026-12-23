@@ -14,19 +14,33 @@ use crate::driver::test_config::TickStyle;
 
 use super::*;
 
+#[derive(Clone, Copy, Default)]
+struct DeadlineStep {
+    late_tick: bool,
+    skipped_ticks: u64,
+}
+
 #[inline]
-fn advance_deadline(deadline: &mut Instant) {
+fn advance_deadline(deadline: &mut Instant) -> DeadlineStep {
+    let target = *deadline;
     let now = Instant::now();
-    if let Some(wait) = deadline.checked_duration_since(now) {
+    let mut skipped_ticks = 0;
+    if let Some(wait) = target.checked_duration_since(now) {
         std::thread::sleep(wait);
         *deadline += TIMESTEP_LENGTH;
-    } else if now.saturating_duration_since(*deadline) > TIMESTEP_LENGTH * 2 {
+    } else if now.saturating_duration_since(target) > TIMESTEP_LENGTH * 2 {
         // Resume on the original cadence after a missed deadline.
-        let late = now.saturating_duration_since(*deadline);
+        let late = now.saturating_duration_since(target);
+        skipped_ticks = (late.as_nanos() / TIMESTEP_LENGTH.as_nanos()) as u64;
         let remainder = Duration::from_nanos((late.as_nanos() % TIMESTEP_LENGTH.as_nanos()) as u64);
         *deadline = now + TIMESTEP_LENGTH.saturating_sub(remainder);
     } else {
         *deadline += TIMESTEP_LENGTH;
+    }
+    let late_tick = Instant::now().saturating_duration_since(target) > Duration::from_millis(10);
+    DeadlineStep {
+        late_tick,
+        skipped_ticks,
     }
 }
 
@@ -286,7 +300,7 @@ impl Live {
 
         // Wait till the right time to send this packet:
         // usually a 20ms tick, in test modes this is either a finite number of runs or user input.
-        self.march_deadline();
+        let step = self.march_deadline();
 
         // Send all.
         self.start_of_work = Some(Instant::now());
@@ -298,6 +312,8 @@ impl Live {
         {
             let (block, inner) = get_memory_indices(i);
             let packet = &mut self.packets[block][inner..];
+            let has_activity = *packet_len > 0 || mixer.has_playing_track();
+            mixer.record_tick_timing(step.late_tick, step.skipped_ticks, has_activity);
             if *packet_len > 0 {
                 let res = mixer.send_packet(&packet[..*packet_len]);
                 rebuild_if_err(mixer, res, &mut self.to_cull, i);
@@ -313,6 +329,7 @@ impl Live {
             let res = mixer
                 .audio_commands_events()
                 .and_then(|()| mixer.check_and_send_keepalive(self.start_of_work));
+            mixer.maybe_log_conn_diag(self.start_of_work);
             rebuild_if_err(mixer, res, &mut self.to_cull, i);
         }
 
@@ -327,7 +344,7 @@ impl Live {
     }
 
     #[cfg(test)]
-    fn _march_deadline(&mut self) {
+    fn _march_deadline(&mut self) -> DeadlineStep {
         // For testing, assume all will have same tick style.
         // Only count 'remaining loops' on one of the nodes.
         let mixer = self.tasks.get_mut(0).map(|m| {
@@ -351,6 +368,7 @@ impl Live {
                         *cnt = cnt.wrapping_sub(1);
                     }
                 }
+                DeadlineStep::default()
             },
         }
     }
@@ -358,19 +376,19 @@ impl Live {
     #[cfg(not(test))]
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn _march_deadline(&mut self) {
-        advance_deadline(&mut self.deadline);
+    fn _march_deadline(&mut self) -> DeadlineStep {
+        advance_deadline(&mut self.deadline)
     }
 
     #[inline]
-    fn march_deadline(&mut self) {
+    fn march_deadline(&mut self) -> DeadlineStep {
         #[cfg(feature = "internals")]
         {
-            return;
+            return DeadlineStep::default();
         }
 
         #[allow(clippy::used_underscore_items)]
-        self._march_deadline();
+        self._march_deadline()
     }
 
     #[inline]

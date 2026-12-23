@@ -106,6 +106,8 @@ pub struct Mixer {
     filter_scratch_b: Vec<f32>,
     filter_ring: VecDeque<f32>,
     crossfade: Option<ActiveCrossfade>,
+    pub(crate) conn_diag: Option<ConnDiag>,
+    empty_buffer_this_tick: bool,
 
     #[cfg(test)]
     pub remaining_loops: Option<u64>,
@@ -114,8 +116,58 @@ pub struct Mixer {
     raw_msg: Option<OutputMessage>,
 }
 
+pub(crate) struct ConnDiag {
+    ssrc: u32,
+    packets_sent: u64,
+    send_failures_would_block: u64,
+    send_failures_other: u64,
+    late_ticks: u64,
+    skipped_ticks: u64,
+    empty_buffer_ticks: u64,
+    max_send_gap_us: u64,
+    last_send_at: Option<Instant>,
+    last_summary_at: Instant,
+    last_logged_snapshot: (u64, u64, u64, u64, u64, u64),
+}
+
+impl ConnDiag {
+    fn new(ssrc: u32) -> Self {
+        Self {
+            ssrc,
+            packets_sent: 0,
+            send_failures_would_block: 0,
+            send_failures_other: 0,
+            late_ticks: 0,
+            skipped_ticks: 0,
+            empty_buffer_ticks: 0,
+            max_send_gap_us: 0,
+            last_send_at: None,
+            last_summary_at: Instant::now(),
+            last_logged_snapshot: (0, 0, 0, 0, 0, 0),
+        }
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64, u64, u64, u64) {
+        (
+            self.packets_sent,
+            self.send_failures_would_block,
+            self.send_failures_other,
+            self.late_ticks,
+            self.skipped_ticks,
+            self.empty_buffer_ticks,
+        )
+    }
+
+    fn has_activity(&self) -> bool {
+        self.snapshot() != (0, 0, 0, 0, 0, 0)
+    }
+}
+
 impl Drop for Mixer {
     fn drop(&mut self) {
+        if self.conn_diag.as_ref().is_some_and(ConnDiag::has_activity) {
+            self.log_conn_diag("drop", Instant::now());
+        }
         self.retire_tracks();
     }
 }
@@ -209,6 +261,8 @@ impl Mixer {
             filter_scratch_b: Vec::with_capacity(STEREO_FRAME_SIZE * 4),
             filter_ring: VecDeque::with_capacity(STEREO_FRAME_SIZE * 8),
             crossfade: None,
+            conn_diag: None,
+            empty_buffer_this_tick: false,
 
             #[cfg(test)]
             remaining_loops: None,
@@ -268,6 +322,17 @@ impl Mixer {
         let error = match msg {
             MixerMessage::AddTrack(t) => self.add_track(*t),
             MixerMessage::SetTrack(t) => {
+                if !self.tracks.is_empty() {
+                    let reason = if t.is_some() {
+                        "track_replaced"
+                    } else {
+                        "track_end"
+                    };
+                    self.log_conn_diag(reason, Instant::now());
+                }
+                if let Some(diag) = &mut self.conn_diag {
+                    diag.last_send_at = None;
+                }
                 self.retire_tracks();
                 self.filter_ring.clear();
                 self.crossfade = None;
@@ -334,7 +399,11 @@ impl Mixer {
                 Ok(())
             },
             MixerMessage::SetConn(conn, ssrc) => {
+                if self.conn_diag.as_ref().is_some_and(ConnDiag::has_activity) {
+                    self.log_conn_diag("reconnect", Instant::now());
+                }
                 self.conn_active = Some(conn);
+                self.init_conn_diag(ssrc);
                 let mut rtp = MutableRtpPacket::new(packet).expect(
                     "Too few bytes in self.packet for RTP header.\
                         (Blame: VOICE_PACKET_MAX?)",
@@ -348,6 +417,10 @@ impl Mixer {
                 Ok(())
             },
             MixerMessage::DropConn => {
+                if self.conn_diag.as_ref().is_some_and(ConnDiag::has_activity) {
+                    self.log_conn_diag("disconnect", Instant::now());
+                }
+                self.conn_diag = None;
                 self.conn_active = None;
                 Ok(())
             },
@@ -447,6 +520,62 @@ impl Mixer {
         }
 
         (events_failure, conn_failure, should_exit)
+    }
+
+    pub(crate) fn init_conn_diag(&mut self, ssrc: u32) {
+        self.conn_diag = Some(ConnDiag::new(ssrc));
+    }
+
+    pub(crate) fn has_playing_track(&self) -> bool {
+        self.tracks.iter().any(|t| t.playing.is_playing())
+    }
+
+    pub(crate) fn record_tick_timing(
+        &mut self,
+        late_tick: bool,
+        skipped_ticks: u64,
+        has_activity: bool,
+    ) {
+        if has_activity {
+            if let Some(diag) = &mut self.conn_diag {
+                if late_tick {
+                    diag.late_ticks += 1;
+                }
+                diag.skipped_ticks += skipped_ticks;
+            }
+        }
+    }
+
+    pub(crate) fn log_conn_diag(&mut self, reason: &'static str, now: Instant) {
+        let Some(diag) = &mut self.conn_diag else {
+            return;
+        };
+        diag.last_summary_at = now;
+        diag.last_logged_snapshot = diag.snapshot();
+        tracing::info!(
+            target: "kairo::voice_diag",
+            reason,
+            ssrc = diag.ssrc,
+            packets_sent = diag.packets_sent,
+            send_failures_would_block = diag.send_failures_would_block,
+            send_failures_other = diag.send_failures_other,
+            late_ticks = diag.late_ticks,
+            skipped_ticks = diag.skipped_ticks,
+            empty_buffer_ticks = diag.empty_buffer_ticks,
+            max_send_gap_ms = format_args!("{:.2}", diag.max_send_gap_us as f64 / 1000.0),
+            "voice send diagnostics"
+        );
+    }
+
+    pub(crate) fn maybe_log_conn_diag(&mut self, now: Option<Instant>) {
+        let now = now.unwrap_or_else(Instant::now);
+        let should_log = self.conn_diag.as_ref().is_some_and(|diag| {
+            now.saturating_duration_since(diag.last_summary_at) >= Duration::from_secs(10)
+                && (diag.snapshot() != diag.last_logged_snapshot || !self.tracks.is_empty())
+        });
+        if should_log {
+            self.log_conn_diag("periodic_10s", now);
+        }
     }
 
     pub(crate) fn update_keepalive(&mut self, ssrc: u32) {
@@ -591,6 +720,12 @@ impl Mixer {
                 let track = self.tracks.swap_remove(i);
                 let handle = self.track_handles.swap_remove(i);
                 Self::retire_track(&self.disposer, track, handle);
+                self.log_conn_diag("track_end", Instant::now());
+                if !self.has_playing_track() {
+                    if let Some(diag) = &mut self.conn_diag {
+                        diag.last_send_at = None;
+                    }
+                }
 
                 self.fire_event(EventMessage::ChangeState(
                     i,
@@ -646,6 +781,7 @@ impl Mixer {
 
     #[inline]
     pub fn mix_and_build_packet(&mut self, packet: &mut [u8]) -> Result<usize> {
+        self.empty_buffer_this_tick = false;
         if let Some(cf) = &mut self.crossfade {
             cf.active_this_tick = false;
             cf.not_ready_this_tick = false;
@@ -696,6 +832,11 @@ impl Mixer {
                 mix_len = MixType::Passthrough(SILENT_FRAME.len());
             } else {
                 // Per official guidelines, send 5x silence BEFORE we stop speaking.
+                if !self.has_playing_track() {
+                    if let Some(diag) = &mut self.conn_diag {
+                        diag.last_send_at = None;
+                    }
+                }
                 return Ok(0);
             }
         } else {
@@ -821,7 +962,7 @@ impl Mixer {
     }
 
     #[inline]
-    pub(crate) fn send_packet(&self, packet: &[u8]) -> Result<()> {
+    pub(crate) fn send_packet(&mut self, packet: &[u8]) -> Result<()> {
         #[cfg(test)]
         let send_status = if let Some(OutputMode::Raw(tx)) = &self.config.override_connection {
             // This case has been handled before buffer clearing in `mix_and_build_packet`.
@@ -834,6 +975,32 @@ impl Mixer {
 
         #[cfg(not(test))]
         let send_status = self.send_packet_(packet);
+
+        match &send_status {
+            Ok(()) if self.conn_active.is_some() => {
+                if let Some(diag) = &mut self.conn_diag {
+                    diag.packets_sent += 1;
+                    let now = Instant::now();
+                    if let Some(prev) = diag.last_send_at {
+                        let gap_us =
+                            u64::try_from(now.duration_since(prev).as_micros()).unwrap_or(u64::MAX);
+                        diag.max_send_gap_us = diag.max_send_gap_us.max(gap_us);
+                    }
+                    diag.last_send_at = Some(now);
+                }
+            },
+            Ok(()) => {},
+            Err(Error::Io(io_err)) if io_err.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Some(diag) = &mut self.conn_diag {
+                    diag.send_failures_would_block += 1;
+                }
+            },
+            Err(_) => {
+                if let Some(diag) = &mut self.conn_diag {
+                    diag.send_failures_other += 1;
+                }
+            },
+        }
 
         send_status.or_else(Error::disarm_would_block)?;
 
@@ -1105,6 +1272,12 @@ impl Mixer {
             match status {
                 MixStatus::Live => track.step_frame(),
                 MixStatus::NotReady => {
+                    if !self.empty_buffer_this_tick {
+                        self.empty_buffer_this_tick = true;
+                        if let Some(diag) = &mut self.conn_diag {
+                            diag.empty_buffer_ticks += 1;
+                        }
+                    }
                     if let Some(cf) = &mut self.crossfade {
                         let uuid = self.track_handles[i].uuid();
                         if uuid == cf.out_uuid || uuid == cf.in_uuid {
