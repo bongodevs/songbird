@@ -59,3 +59,16 @@ async fn http_webm_forward_seek_correct() {
 async fn http_webm_backward_seek_correct() {
     backward_seek_correct(|| HttpRequest::new(Client::new(), HTTP_WEBM_TARGET.into())).await;
 }
+
+#[test]
+fn only_temporary_http_failures_are_retried() {
+    let status = |code| AudioStreamError::Fail(Box::new(HttpStatus(code)));
+    assert!(is_transient(&status(StatusCode::BAD_GATEWAY)));
+    assert!(is_transient(&status(StatusCode::TOO_MANY_REQUESTS)));
+    assert!(!is_transient(&status(StatusCode::FORBIDDEN)));
+    assert!(!is_transient(&status(StatusCode::NOT_FOUND)));
+    assert!(!is_transient(&AudioStreamError::Fail(
+        "HTTP media representation changed".into()
+    )));
+    assert!(!is_transient(&AudioStreamError::Unsupported));
+}
