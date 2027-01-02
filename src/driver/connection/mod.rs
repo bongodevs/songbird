@@ -407,6 +407,10 @@ fn generate_url(endpoint: &str) -> Result<Url> {
         return Url::parse(&format!("ws://{rest}/?v={VOICE_GATEWAY_VERSION}"))
             .or(Err(Error::EndpointUrl));
     }
+    let endpoint = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    let endpoint = endpoint.strip_suffix(":80").unwrap_or(endpoint);
     Url::parse(&format!("wss://{endpoint}/?v={VOICE_GATEWAY_VERSION}")).or(Err(Error::EndpointUrl))
 }
 
