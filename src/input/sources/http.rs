@@ -147,9 +147,7 @@ impl HttpRequest {
 
         let status = resp.status();
         if !status.is_success() {
-            let msg: Box<dyn std::error::Error + Send + Sync + 'static> =
-                format!("failed with http status code: {status}").into();
-            return Err(AudioStreamError::Fail(msg));
+            return Err(AudioStreamError::Fail(Box::new(HttpStatus(status))));
         }
 
         let requested_offset = offset.unwrap_or(0);
@@ -239,6 +237,45 @@ impl HttpRequest {
             })
         }
     }
+}
+
+#[derive(Debug)]
+struct HttpStatus(StatusCode);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed with http status code: {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+/// Whether reopening the same request later could succeed.
+pub(crate) fn is_transient(error: &AudioStreamError) -> bool {
+    let AudioStreamError::Fail(why) = error else {
+        return false;
+    };
+    if let Some(HttpStatus(status)) = why.downcast_ref() {
+        return status.is_server_error()
+            || matches!(
+                *status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            );
+    }
+    let Some(request) = why.downcast_ref::<reqwest::Error>() else {
+        return false;
+    };
+    if request.is_redirect() || request.is_builder() {
+        return false;
+    }
+    let mut source = std::error::Error::source(request);
+    while let Some(cause) = source {
+        if cause.is::<egress::Denied>() {
+            return false;
+        }
+        source = cause.source();
+    }
+    true
 }
 
 fn response_bounds(

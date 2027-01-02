@@ -16,6 +16,18 @@ pub trait HttpEgressPolicy: Debug + Send + Sync + 'static {
     fn check_redirect(&self, scope: Option<&Url>, previous: &[Url], next: &Url) -> io::Result<()>;
 }
 
+/// Marks a DNS answer the policy rejected, so it is never retried.
+#[derive(Debug)]
+pub(super) struct Denied(io::Error);
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for Denied {}
+
 #[derive(Debug)]
 pub(super) struct Routes {
     public: Client,
@@ -110,7 +122,8 @@ impl Resolve for Resolver {
             for address in addresses {
                 guard
                     .policy
-                    .check_address(guard.scope.as_ref(), name.as_str(), address.ip())?;
+                    .check_address(guard.scope.as_ref(), name.as_str(), address.ip())
+                    .map_err(Denied)?;
                 checked.push(address);
             }
             Ok(Box::new(checked.into_iter()) as Addrs)
