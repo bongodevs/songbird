@@ -297,10 +297,25 @@ fn checked_range(
     Some((end, total))
 }
 
+/// Small enough to finish well within the adapter's 15 s wait on a slow CDN.
+const MAX_SEQUENTIAL_SKIP: u64 = 512 * 1024;
+const SKIP_CHUNK: usize = 16 * 1024;
+
+fn ranged_seek(req: HttpRequest, target: u64, len: Option<u64>) -> StreamSeekState {
+    StreamSeekState::Pending {
+        target,
+        fut: Box::pin(async move { req.create_stream(Some(target), len).await }),
+    }
+}
+
 enum StreamSeekState {
     Idle,
     Ready(IoResult<u64>),
     Eof(u64),
+    Skipping {
+        target: u64,
+        scratch: Box<[u8]>,
+    },
     Pending {
         target: u64,
         fut: Pin<Box<dyn Future<Output = Result<HttpStream, AudioStreamError>> + Send>>,
@@ -388,18 +403,51 @@ impl AsyncSeek for HttpStream {
         let Some(req) = self.resume.clone() else {
             return Err(IoErrorKind::Unsupported.into());
         };
-        let len = self.len;
-        *self.seek.lock() = StreamSeekState::Pending {
-            target,
-            fut: Box::pin(async move { req.create_stream(Some(target), len).await }),
+        // Demuxers such as MP4 hop forward between chunks. Reading past a short gap is
+        // cheaper than a new ranged request, and cannot fail the way a new request can.
+        let skip = target > self.pos && target - self.pos <= MAX_SEQUENTIAL_SKIP;
+        *self.seek.lock() = if skip {
+            StreamSeekState::Skipping {
+                target,
+                scratch: vec![0; SKIP_CHUNK].into_boxed_slice(),
+            }
+        } else {
+            ranged_seek(req, target, self.len)
         };
         Ok(())
     }
 
     fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<u64>> {
-        let state = std::mem::replace(&mut *self.seek.lock(), StreamSeekState::Idle);
+        let mut state = std::mem::replace(&mut *self.seek.lock(), StreamSeekState::Idle);
+        if let StreamSeekState::Skipping { target, scratch } = &mut state {
+            let target = *target;
+            while self.pos < target {
+                let want = usize::try_from(target - self.pos)
+                    .map_or(scratch.len(), |n| n.min(scratch.len()));
+                let mut buf = ReadBuf::new(&mut scratch[..want]);
+                // Through `poll_read`, so that the range length stays checked.
+                match self.as_mut().poll_read(cx, &mut buf) {
+                    Poll::Pending => {
+                        *self.seek.lock() = state;
+                        return Poll::Pending;
+                    },
+                    Poll::Ready(Ok(())) if !buf.filled().is_empty() => {},
+                    // The response broke or ended early: ask for the range instead.
+                    Poll::Ready(_) => break,
+                }
+            }
+            if self.pos >= target {
+                return Poll::Ready(Ok(target));
+            }
+            let Some(req) = self.resume.clone() else {
+                return Poll::Ready(Err(IoErrorKind::UnexpectedEof.into()));
+            };
+            state = ranged_seek(req, target, self.len);
+        }
+
         match state {
             StreamSeekState::Idle => Poll::Ready(Ok(self.pos)),
+            StreamSeekState::Skipping { .. } => unreachable!("handled above"),
             StreamSeekState::Ready(res) => Poll::Ready(res),
             StreamSeekState::Eof(total) => {
                 self.stream = Box::new(tokio::io::empty());
